@@ -9,6 +9,7 @@ from .extraction import (
 )
 from .orchestration import (
     load_variable_groups,
+    load_stages,
     load_group_hierarchy,
     subset_variable_groups,
     GroupNode,
@@ -48,6 +49,7 @@ __all__ = [
     "resolve_site_key",
     "resolve_evidence_text",
     "load_variable_groups",
+    "load_stages",
     "load_group_hierarchy",
     "subset_variable_groups",
     "GroupNode",
