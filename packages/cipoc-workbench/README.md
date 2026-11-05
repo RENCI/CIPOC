@@ -1,19 +1,14 @@
 # CIPOC Workbench
 
-A browser app for reviewing one CIPOC extraction run: the coded values and the
-evidence behind them, the clinical notes, every model call, a comparison against
-ground truth, and reviewer feedback. It is a separate package and does not import
-the CIPOC runtime.
+The CIPOC Workbench is a standalone browser interface for reviewing a canonical
+CIPOC `OrchestratorRunResult` JSON artifact, comparing extracted values with
+optional ground truth, and saving reviewer feedback. It accepts
+`schema_version: "1.0"`, `"1.1"`, `"1.2"`, and `"1.3"` and does not import the CIPOC runtime.
+New runtime result and failure artifacts emit `1.3`; runtime readers accept all four.
+Historical artifacts are displayed as recorded, without rewriting or revalidating
+their clinical results. The bundled example remains a `1.0` compatibility fixture.
 
-> **PHI:** run files contain the full clinical notes, and feedback can quote them.
-> The server has no authentication, so keep it on `127.0.0.1` or another trusted
-> interface.
-
-![Variables view](docs/images/variables.png)
-
-## Install
-
-From the repository root:
+Install it independently of the CIPOC runtime:
 
 ```bash
 python -m pip install ./packages/cipoc-workbench
