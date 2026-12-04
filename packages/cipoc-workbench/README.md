@@ -73,7 +73,7 @@ cipoc-workbench serve \
 ### Run file
 
 The JSON artifact from a completed CIPOC run (`OrchestratorRunResult`,
-`schema_version` 1.0, 1.1 or 1.2). Failed-run artifacts can't be opened. To make
+`schema_version` 1.0 through 1.4). Failed-run artifacts can't be opened. To make
 one from the repository root:
 
 ```bash
