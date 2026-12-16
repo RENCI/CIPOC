@@ -40,6 +40,7 @@ from cipoc.models import (
     ClinicalNote,
     ConceptWithEvidence,
     ConfidenceLevel,
+    HistologySelection,
     ProcessedClinicalNote,
     TextSpan,
     ValidatedVariableGroupOutput,
@@ -47,13 +48,51 @@ from cipoc.models import (
     VariableOutput,
     build_concept_presence_dict,
 )
-from cipoc.tools import load_group_hierarchy, load_variable_groups
+from cipoc.tools import load_group_hierarchy, load_stages, load_variable_groups
 from cipoc.utils.utils import CipocConfig
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 NOTE_BUNDLE = REPO_ROOT / "tests" / "fixtures" / "note_bundle.json"
 VARIABLE_GROUPS = REPO_ROOT / "config" / "variable_groups.json"
+SCOPING_DICTIONARY = REPO_ROOT / "tests" / "fixtures" / "scoping_dictionary.json"
+# Primary Site codes per tissue, in the form ``tissue_site_codes`` builds from the
+# scoping dictionary, for the tissues the tests restrict or infer.
+TISSUE_CODES = {
+    "breast": frozenset({"C500", "C501", "C502", "C503", "C504", "C505", "C506", "C508", "C509"}),
+    "lung": frozenset({"C340", "C341", "C342", "C343", "C348", "C349"}),
+    "ovary": frozenset({"C569"}),
+    "small_intestine": frozenset({"C170", "C171", "C172", "C173", "C178", "C179"}),
+}
+
+
+def primary_site_codes() -> dict[str, str]:
+    """Item 400's codes as the scoping fixture's tissues hold them.
+
+    A synthetic NAACCR dictionary needs exactly these for the orchestrator's
+    coverage check to accept the fixture.
+    """
+    scoping = json.loads(SCOPING_DICTIONARY.read_text())
+    return {
+        code: description
+        for tissue in scoping["tissues"].values()
+        for code, description in tissue["codes"]["400"].items()
+    }
+
+
+def histology_pair_codes() -> dict[str, str]:
+    """Item 522's code/behavior pairs as the scoping fixture's site groups list them.
+
+    A synthetic NAACCR dictionary needs these for the orchestrator's check that
+    the site groups only offer the dictionary's pairs.
+    """
+    scoping = json.loads(SCOPING_DICTIONARY.read_text())
+    return {
+        pair: code["description"]
+        for group in scoping["histology"].values()
+        for family in group["families"].values()
+        for pair, code in family["codes"].items()
+    }
 
 
 def load_notes() -> list[ClinicalNote]:
@@ -73,6 +112,12 @@ class Outcome:
     repairs: int = 0
     # True when the repair budget is exhausted while still invalid (-> ERROR).
     exhausted: bool = False
+    # How the real extractor's two histology steps reached a 522 result. The
+    # fake doesn't run the steps; it attaches this to the finished result.
+    histology: HistologySelection | None = None
+    # For a null value, quote the note anyway: the notes discuss the variable
+    # without settling a code, which gives it the unknown default code.
+    quoted: bool = False
 
 
 @dataclass
@@ -308,7 +353,7 @@ class FakeExtractor:
         note = notes[0] if notes else None
         spans = (
             [TextSpan(note_id=note.note_id, text=note.content.splitlines()[0])]
-            if outcome.value is not None and note is not None
+            if (outcome.value is not None or outcome.quoted) and note is not None
             else []
         )
         return VariableOutput(
@@ -375,6 +420,7 @@ class FakeExtractor:
                     is_valid=state.task.is_valid,
                     validation_errors=list(state.task.validation_errors),
                     extraction_attempts=state.task.extraction_attempts,
+                    histology=self._script.outcome(state.task.variable.item_id).histology,
                 )
             ]
         }
@@ -391,7 +437,8 @@ def build_fake_orchestrator(script: Script | None = None) -> OrchestratorAgent:
 
     ``_scope_group`` is stubbed to a pass-through so the 2 MB data dictionary is
     never read: it only fills variable metadata the dashboard does not display,
-    and skipping it keeps the fixture fast and hermetic.
+    and skipping it keeps the fixture fast and hermetic. ``TISSUE_CODES`` stands
+    in for the site dictionary's tissue table.
     """
     script = script or Script()
     agent = object.__new__(OrchestratorAgent)
@@ -413,10 +460,12 @@ def build_fake_orchestrator(script: Script | None = None) -> OrchestratorAgent:
         subagent._llm_config = llm_config
         subagent._retry_policy = retry_policy
     agent._target_variables = load_variable_groups(VARIABLE_GROUPS)
+    agent._stages = load_stages(VARIABLE_GROUPS)
     agent._target_group_hierarchy = load_group_hierarchy(VARIABLE_GROUPS)
     agent._variable_groups_path = VARIABLE_GROUPS
     agent._data_dictionary_path = None
     agent._site_data_dictionary_path = None
+    agent._tissue_codes = TISSUE_CODES
     agent._rule_store = None
     agent._scope_group = lambda group, case_facts: group  # type: ignore[method-assign]
     agent._graph = agent._build_graph()

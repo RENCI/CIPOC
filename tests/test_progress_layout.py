@@ -46,7 +46,7 @@ def dashboard_snapshot():
     update(410, stage=Stage.DONE, status="not_found", confidence="low")
 
     terminal(
-        (690, 700, 710, 720, 740),
+        (1350, 1390, 1400, 1410),
         "not_applicable",
         detail="Corpus gate not met: treatment.",
     )
@@ -70,9 +70,9 @@ def dashboard_snapshot():
         flag="?",
     )
 
-    terminal((674, 676, 682), "extracted", value="1", confidence="high")
+    terminal((676, 682), "extracted", value="1", confidence="high")
     update(
-        672,
+        674,
         stage=Stage.DONE,
         status="error",
         detail="Invalid code returned by extractor.",
@@ -80,8 +80,8 @@ def dashboard_snapshot():
         flag="!",
     )
 
-    update(670, stage=Stage.RETRIEVE)
-    update(671, stage=Stage.IDLE)
+    update(1290, stage=Stage.RETRIEVE)
+    update(1291, stage=Stage.IDLE)
     update(
         3843,
         stage=Stage.DONE,
@@ -95,6 +95,12 @@ def dashboard_snapshot():
     update(523, stage=Stage.DONE, status="extracted", value="3", confidence="max")
 
     terminal((764, 820, 830, 1182, 3280, 756), "not_found", confidence="low")
+    # A 2026 diagnosis closes the older equivalents as soon as 390 is coded.
+    terminal(
+        (440, 759, 2800, 2850, 2851, 2852, 2853, 2854),
+        "not_applicable",
+        detail="Not collected for 2026 diagnoses.",
+    )
     terminal(
         (832, 3836, 3838, 3839, 3840, 3841, 3842),
         "not_applicable",
@@ -150,7 +156,7 @@ class ProgressLayoutTests(unittest.TestCase):
     def test_typed_and_mapping_composites_have_conditional_annotations(self):
         conjunction = {"all_of": [
             {"primary_sites": ["C440-C449"]},
-            {"histology_families": ["melanoma"]},
+            {"histology_families": ["872", "873"]},
         ]}
         for applies_to in (
             conjunction,
@@ -170,8 +176,9 @@ class ProgressLayoutTests(unittest.TestCase):
             ({"gross_primary_sites": ["ovary"]}, "site:ovary"),
             ({"primary_sites": ["C440-C449"]}, "site:C440-C449"),
             ({"primary_sites": ["C500", "C504"]}, "site:C500/C504"),
+            ({"histology_families": ["872", "873", "874"]}, "site:872/873"),
+            ({"gross_primary_sites": ["breast"], "histology_families": ["872"]}, "site:breast/872"),
             ({"histology_families": ["melanoma"]}, "site:melanoma"),
-            ({"gross_primary_sites": ["breast"], "histology_families": ["melanoma"]}, "site:breast/melanoma"),
             ({"any_of": [], "all_of": []}, "gate:treatment"),
         ):
             typed = TargetGroup(
@@ -180,6 +187,20 @@ class ProgressLayoutTests(unittest.TestCase):
             )
             for group in (typed, typed.model_dump(mode="json")):
                 with self.subTest(applies_to=applies_to, representation=type(group).__name__):
+                    model = ProgressModel("Orchestrator", 0.0, target_groups=[group])
+                    self.assertEqual(model.snapshot().groups[0].annotation, expected)
+
+    def test_stage_annotation_names_every_stage_but_dependent(self):
+        for stage, expected in (
+            ("initial", "initial"),
+            ("histology", "histology"),
+            ("discriminator", "discriminator"),
+            ("dependent", ""),
+            (None, ""),
+        ):
+            typed = TargetGroup(group_id="staged", variables=[{"item_id": 522}], stage=stage)
+            for group in (typed, typed.model_dump(mode="json")):
+                with self.subTest(stage=stage, representation=type(group).__name__):
                     model = ProgressModel("Orchestrator", 0.0, target_groups=[group])
                     self.assertEqual(model.snapshot().groups[0].annotation, expected)
 
@@ -217,8 +238,10 @@ class ProgressLayoutTests(unittest.TestCase):
         self.assertIn("1114", text)
         self.assertIn("validate·2", text)
 
-    def test_24_row_dashboard_keeps_all_top_level_groups_and_active_details(self):
-        rows = build_rows(self.snapshot, 100, 24, now=172.0)
+    def test_a_dashboard_tall_enough_keeps_all_top_level_groups_and_active_details(self):
+        # Metastases holds 11 items since the CS Mets items joined it, so every
+        # header fits beside it from 27 rows; at 24 the later groups scroll.
+        rows = build_rows(self.snapshot, 100, 27, now=172.0)
         text = "\n".join(render_lines(rows))
 
         for group in self.snapshot.groups:
@@ -228,6 +251,14 @@ class ProgressLayoutTests(unittest.TestCase):
         self.assertIn("▾ Metastases", text)
         self.assertIn("1114", text)
         self.assertIn("validate·2", text)
+        self.assertNotIn("below", text)
+
+    def test_a_24_row_dashboard_keeps_the_active_group_and_scrolls_the_rest(self):
+        text = "\n".join(render_lines(build_rows(self.snapshot, 100, 24, now=172.0)))
+
+        self.assertIn("▾ Metastases", text)
+        self.assertIn("validate·2", text)
+        self.assertIn("groups below", text)
 
     def test_final_report_prompt_is_live_layout_only(self):
         snapshot = replace(self.snapshot, finished=True, branches=())

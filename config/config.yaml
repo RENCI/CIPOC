@@ -23,6 +23,9 @@ llm:
   endpoint_compatibility: standard
   # use_responses_api: false
   # endpoint_compatibility: databricks
+  # "prompt" sends no response_format or tools: the JSON Schema goes in the
+  # prompt and JSON is parsed from the reply text. Use it for endpoints that
+  # reject both, e.g. newer Claude models behind Databricks' OpenAI-compatible API.
   structured_output_method: json_schema
 
   # Process-wide synchronous per-model cap, shared by live wrappers using the
@@ -62,7 +65,8 @@ agents:
 
 documents:
   documents_path: documents/
-  data_dictionary_path: documents/manuals/naaccr_data_dictionary_v25.json
+  data_dictionary_path: documents/naaccr_data_dictionary_v25.json
   site_data_dictionary_path: documents/cipoc_data_dictionary.json
   variable_groups_path: config/variable_groups.json
+  default_codes_path: config/variable_defaults.json
   # variable_groups_path: config/initial_extraction_test.json

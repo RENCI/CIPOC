@@ -3,12 +3,13 @@ import hashlib
 import time
 from collections import Counter
 from datetime import datetime, timezone
+from functools import cached_property
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from uuid import uuid4
 
 from operator import add
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Sequence
 from typing_extensions import Annotated, Literal
 from pydantic import BaseModel, Field, model_validator
 
@@ -19,7 +20,8 @@ from langgraph.graph.message import add_messages
 from langchain.messages import AnyMessage, HumanMessage, SystemMessage
 
 from cipoc.llm import BaseAgentModel
-from cipoc.tools import build_corpus_descriptors, build_corpus_digests, VariableValueValidator, build_variable_group, load_group_hierarchy, load_variable_groups, evaluate_note_filter, eligible_groups, pending_group, resolve_leftovers, derive_case_facts, not_found_results, to_case_results, build_report, resolve_site_key
+from cipoc.tools import build_corpus_descriptors, build_corpus_digests, VariableValueValidator, build_variable_group, load_data_dictionary, load_group_hierarchy, load_stages, load_variable_groups, evaluate_note_filter, eligible_groups, pending_group, resolve_leftovers, out_of_year_results, with_ssf_equivalents, ssf_equivalent_results, discriminator_results, with_discriminator_variables, overlay_schema_variable, derive_case_facts, candidate_gross_sites, not_found_results, to_case_results, build_report, load_scoping_dictionary, check_primary_site_coverage, check_histology_pairs, histology_pairs, build_histology_scope, lookup_variable_info, tissue_site_codes, checkpoint_one_stop_reason, checkpoint_two_stop_reason, stop_pending_results, load_default_codes, check_default_codes, default_code_candidates, default_code_results
+from cipoc.tools.scoping import HISTOLOGY_ITEM
 from cipoc.utils import CipocConfig, ObservabilityCollector, run_graph_stream
 from cipoc.utils.progress.events import ProgressEvent
 from cipoc.utils.progress.runner import validate_graph_concurrency
@@ -30,6 +32,7 @@ from cipoc.models import (
     CaseVariableResult,
     ClinicalNote,
     ConfidenceLevel,
+    DefaultCodeTable,
     NoteDigest,
     NoteCorpusDescriptors,
     NoteSelectionProvenance,
@@ -50,6 +53,10 @@ from cipoc.models import (
     VariableStatus,
     ProcessedClinicalNote,
     CancerStatus,
+    ExtractionStop,
+    ReportabilityStop,
+    ScopingDictionary,
+    SsfEquivalent,
     confidence_field,
 )
 
@@ -92,9 +99,17 @@ class CaseState(BaseModel):
         default=None,
         description="Reason no further extraction can be attempted for this case.",
     )
+    reportability_stop: ReportabilityStop | None = Field(
+        default=None,
+        description="Set once, by the reportability checkpoint that closed the case's pending variables.",
+    )
     report: CaseReport | None = Field(
         default=None,
         description="Review roll-up assembled at finalization; absent until then.",
+    )
+    ssf_equivalents: Annotated[dict[int, SsfEquivalent], dict_merge_reducer] = Field(
+        default_factory=dict,
+        description="CS Site-Specific Factors extracted in place of requested items, keyed by the SSF's item ID; written by plan_extraction.",
     )
     note_corpus: Annotated[dict[int | str, ClinicalNote | ProcessedClinicalNote], dict_merge_reducer] = Field(
         default_factory=dict,
@@ -114,7 +129,7 @@ class CaseState(BaseModel):
 
     @property
     def outstanding_item_ids(self) -> set[int]:
-        """Item IDs still awaiting a result — the graph's continue/stop signal."""
+        """Item IDs still awaiting a result -- the graph's continue/stop signal."""
         return {
             item_id
             for item_id, result in self.variable_results.items()
@@ -128,7 +143,9 @@ class CaseState(BaseModel):
             variable_results=dict(self.variable_results),
             note_selection=dict(self.note_selection),
             fatal_blocker=self.fatal_blocker,
+            reportability_stop=self.reportability_stop,
             report=self.report,
+            ssf_equivalents=dict(self.ssf_equivalents),
         )
 
 
@@ -192,7 +209,22 @@ class OrchestratorOutput(BaseModel):
     variable_results: dict[int, CaseVariableResult] = Field(default_factory=dict)
     note_selection: dict[str, NoteSelectionProvenance] = Field(default_factory=dict)
     fatal_blocker: str | None = None
+    reportability_stop: ReportabilityStop | None = None
     report: CaseReport | None = None
+    ssf_equivalents: dict[int, SsfEquivalent] = Field(default_factory=dict)
+
+
+def run_recursion_limit(stages: Sequence[str]) -> int:
+    """Supersteps a run may take, which LangGraph caps at 25 by default.
+
+    The scan takes five (initialize, scan_notes, note_branch,
+    characterize_corpus, finalize_case). Each stage takes a planning pass,
+    extraction and the merge, plus a check_state round trip for every way
+    planning settles items without extracting them: by year, by SSF, by
+    discriminator, and as leftovers. Sixteen per stage leaves room to spare,
+    and the discriminator file's four stages need more than the default.
+    """
+    return 10 + 16 * len(stages)
 
 
 class OrchestratorAgent(BaseAgent):
@@ -210,11 +242,66 @@ class OrchestratorAgent(BaseAgent):
         variable_groups_path = self._config.documents().variable_groups_path
         self._variable_groups_path = variable_groups_path
         self._target_variables = load_variable_groups(variable_groups_path)
+        self._stages = load_stages(variable_groups_path)
         self._target_group_hierarchy = load_group_hierarchy(variable_groups_path)
         # Config groups carry only item_id/name; the NAACCR dictionary supplies
-        # metadata and the tissue-keyed dictionary supplies case-scoped codes.
+        # metadata and the scoping dictionary supplies case-scoped codes.
         self._data_dictionary_path = self._config.documents().data_dictionary_path
         self._site_data_dictionary_path = self._config.documents().site_data_dictionary_path
+        self._default_codes_path = self._config.documents().default_codes_path
+
+    @cached_property
+    def _data_dictionary(self) -> dict:
+        """The NAACCR data dictionary, read once per agent on first use.
+
+        Deferred for the same reason as ``_site_dictionary``.
+        """
+        return load_data_dictionary(getattr(self, "_data_dictionary_path", None))
+
+    @cached_property
+    def _site_dictionary(self) -> ScopingDictionary | None:
+        """The scoping dictionary, read once per agent on first use.
+
+        Deferred rather than read here so that a missing file still fails the run
+        that needs it, not construction; ``run()`` digests the same file first.
+        Its tissues must cover exactly the NAACCR dictionary's Primary Site codes,
+        and its histology lists may only offer the NAACCR dictionary's histology
+        pairs.
+        """
+        path = getattr(self, "_site_data_dictionary_path", None)
+        if path is None:
+            return None
+        scoping = load_scoping_dictionary(path)
+        check_primary_site_coverage(
+            scoping, lookup_variable_info(400, self._data_dictionary).valid_codes or {}
+        )
+        check_histology_pairs(scoping, self._histology_pairs)
+        return scoping
+
+    @cached_property
+    def _default_codes(self) -> DefaultCodeTable | None:
+        """The no-value and unknown codes, read once per agent on first use.
+
+        Deferred like ``_site_dictionary``. Each code must be one of its item's
+        NAACCR codes, so a typo fails the run instead of leaving the variable
+        blank in every case. None when the config turns default codes off.
+        """
+        path = getattr(self, "_default_codes_path", None)
+        if path is None:
+            return None
+        table = load_default_codes(path)
+        check_default_codes(table, self._data_dictionary, self._value_validator)
+        return table
+
+    @cached_property
+    def _tissue_codes(self) -> dict[str, frozenset[str]]:
+        """Each tissue's Primary Site codes, which ``site_applies`` narrows by."""
+        return tissue_site_codes(self._site_dictionary)
+
+    @cached_property
+    def _histology_pairs(self) -> dict[str, str]:
+        """Histology (522)'s code/behavior pairs and descriptions, for the block fallback."""
+        return histology_pairs(self._data_dictionary)
 
     # --- Graph wiring (compiled once per instance) ---
     def _wire_graph(self, workflow: StateGraph) -> None:
@@ -305,47 +392,45 @@ class OrchestratorAgent(BaseAgent):
         return {"note_corpus": {note.note_id: processed_note}}
     
     def characterize_corpus(self, state: CaseState) -> dict:
+        """Roll the scanned notes up into corpus descriptors and digests, infer
+        candidate gross sites from the mentions, and run reportability checkpoint
+        1. A case that isn't reportable has every PENDING variable closed as
+        NOT_APPLICABLE, flagged ``stopped_by`` with the evidence recorded once
+        in ``reportability_stop``, so ``route_from_check`` finalizes it. That's
+        a normal outcome, not a ``fatal_blocker``.
+        """
         descriptors = build_corpus_descriptors(state.note_corpus)
         digests = build_corpus_digests(state.note_corpus)
+        # Checkpoint 1 reads the caller-supplied facts, before characterization
+        # adds a gross site of its own.
+        stop_reason = checkpoint_one_stop_reason(state.case_facts, state.note_corpus)
         case_facts = state.case_facts
-        if case_facts is None or (not case_facts.primary_site and not case_facts.gross_primary_site):
-            site_dictionary = {}
-            site_dictionary_path = getattr(self, "_site_data_dictionary_path", None)
-            if site_dictionary_path is not None:
-                with open(site_dictionary_path, "r") as file:
-                    site_dictionary = json.load(file)
-            for status in ("current", "recent", "historical"):
-                affected_tissues = (descriptors.affected_tissues or {}).get(
-                    status, set()
-                )
-                if isinstance(affected_tissues, str):
-                    affected_tissues = [affected_tissues]
-                tissues = {
-                    tissue.strip()
-                    for tissue in affected_tissues
-                    if tissue.strip()
-                }
-                if not tissues:
-                    continue
-                if site_dictionary:
-                    resolved_sites = {
-                        resolve_site_key(
-                            CaseFacts(gross_primary_site=tissue), site_dictionary
-                        )
-                        for tissue in tissues
+        if case_facts is None or not (
+            case_facts.primary_site
+            or case_facts.gross_primary_site
+            or case_facts.candidate_gross_sites
+        ):
+            candidates = candidate_gross_sites(state.note_corpus)
+            if candidates:
+                # The Workbench validates the gross site as text, so it holds
+                # only a lone candidate.
+                case_facts = (case_facts or CaseFacts()).model_copy(
+                    update={
+                        "candidate_gross_sites": candidates,
+                        "gross_primary_site": candidates[0] if len(candidates) == 1 else None,
                     }
-                else:
-                    resolved_sites = tissues
-                if len(resolved_sites) == 1 and None not in resolved_sites:
-                    case_facts = (case_facts or CaseFacts()).model_copy(
-                        update={"gross_primary_site": resolved_sites.pop()}
-                    )
-                break
-        return {
+                )
+        update = {
             "note_corpus_descriptors": descriptors,
             "note_digests": digests,
             "case_facts": case_facts,
         }
+        if stop_reason is not None:
+            update["reportability_stop"] = ReportabilityStop(checkpoint=1, reason=stop_reason)
+            update["variable_results"] = stop_pending_results(
+                state.variable_results, ExtractionStop.NOT_REPORTABLE
+            )
+        return update
 
     def check_state(self, state: CaseState) -> dict:
         """Loop hub (flow Step 4). Pure pass-through: the branch decision lives
@@ -374,15 +459,47 @@ class OrchestratorAgent(BaseAgent):
         ``build_variable_group`` returns a plain ``VariableGroupInfo`` (no gating),
         so its enriched variables are merged back onto the pending ``TargetGroup``
         by item ID; the original ordering is kept. Missing or unusable dictionary
-        metadata fails explicitly before the group makes model calls.
+        metadata fails explicitly before the group makes model calls. With a
+        site dictionary, Histology (522) also gets its ``histology_scope`` for the
+        coded Primary Site, or the unknown primary's when none is coded, limited
+        to the codes the diagnosis year's algorithm accepts.
+
+        A variable that arrives with its own codes comes from a staging schema:
+        a CS Site-Specific Factor standing in for a requested item
+        (``with_ssf_equivalents``), or a schema discriminator with its table
+        (``with_discriminator_variables``). It keeps the schema's name,
+        description and codes, and takes only the format and length from the
+        NAACCR dictionary (``overlay_schema_variable``).
         """
         enriched = build_variable_group(
             [variable.item_id for variable in group.variables],
-            self._data_dictionary_path,
+            self._data_dictionary,
             case_facts=case_facts,
-            site_data_dictionary_path=self._site_data_dictionary_path,
+            site_dictionary=self._site_dictionary,
+            schema_codes={
+                variable.item_id: variable.valid_codes
+                for variable in group.variables
+                if variable.valid_codes is not None
+            },
         )
         enriched_by_id = {variable.item_id: variable for variable in enriched.variables}
+        for variable in group.variables:
+            if variable.valid_codes is not None:
+                enriched_by_id[variable.item_id] = overlay_schema_variable(
+                    enriched_by_id[variable.item_id], variable
+                )
+        histology = enriched_by_id.get(HISTOLOGY_ITEM)
+        if histology is not None and self._site_dictionary is not None:
+            # Histology is chosen in two steps from the coded site's list, so it
+            # carries that list and the block fallback instead of narrowed codes.
+            enriched_by_id[HISTOLOGY_ITEM] = histology.model_copy(update={
+                "histology_scope": build_histology_scope(
+                    self._site_dictionary,
+                    case_facts.primary_site if case_facts else None,
+                    self._histology_pairs,
+                    case_facts.date_of_diagnosis if case_facts else None,
+                ),
+            })
         return group.model_copy(
             update={
                 "variables": [
@@ -395,14 +512,87 @@ class OrchestratorAgent(BaseAgent):
     def plan_extraction(self, state: CaseState) -> Command:
         """Flow Step 5. Fan out every currently-eligible group to the extract
         branch; at the fixed point (nothing eligible) resolve the leftovers so
-        check_state finalizes. Note-level filtering is intentionally NOT here — it
+        check_state finalizes. Note-level filtering is intentionally NOT here -- it
         is per-group and happens inside the branch.
+
+        Reportability checkpoint 2 runs first. Every route to a later stage passes
+        through here, whether the histology stage closed by extraction, at plan
+        time, or from structured data, so a case it shows isn't reportable stops
+        before any later-stage group is planned.
+
+        Next, once Date of Diagnosis (390) gives a year, every PENDING item the
+        site dictionary doesn't collect for that year ends NOT_APPLICABLE. Like
+        the checkpoint, that goes back through check_state, so planning resumes
+        from the closed results: a closed item is never extracted, and a group
+        left with none pending is terminal and releases the next stage.
+
+        In a CS or TNM year, an item a schema held in a Site-Specific Factor waits
+        until its group is ready, when the earlier stages have coded the site and
+        histology. It's then replaced by the case's SSF, BLOCKED when the
+        candidate schemas disagree, or closed like the others
+        (``ssf_equivalent_results``), again through check_state. Each SSF is
+        recorded in ``ssf_equivalents`` and planned as part of its group
+        (``with_ssf_equivalents``), so it's extracted with the group and keeps
+        the run open while it's PENDING.
+
+        With the discriminator variable groups file, the schema discriminators
+        (3926, 3927, 2879) run in their own stage after histology. Each one the
+        case's candidate schemas don't differ by ends NOT_APPLICABLE
+        (``discriminator_results``), again through check_state, and the rest are
+        sent with their table's codes (``with_discriminator_variables``). A coded
+        discriminator is a case fact, so the dependent stage's schemas narrow to
+        the one it picks.
         """
+        if state.reportability_stop is None:
+            stop_reason = checkpoint_two_stop_reason(
+                state.case_facts, state.target_variables, state.variable_results
+            )
+            if stop_reason is not None:
+                return Command(goto="check_state", update={
+                    "reportability_stop": ReportabilityStop(checkpoint=2, reason=stop_reason),
+                    "variable_results": stop_pending_results(
+                        state.variable_results, ExtractionStop.NOT_REPORTABLE
+                    ),
+                })
+        groups = with_ssf_equivalents(
+            state.target_variables, state.ssf_equivalents, self._site_dictionary
+        )
+        closed = out_of_year_results(
+            groups,
+            state.variable_results,
+            self._site_dictionary,
+            state.case_facts.date_of_diagnosis if state.case_facts else None,
+        )
+        if closed:
+            return Command(goto="check_state", update={"variable_results": closed})
         ready = eligible_groups(
-            state.target_variables,
+            groups,
             state.variable_results,
             state.note_corpus_descriptors,
             state.case_facts,
+            stages=self._stages,
+            tissue_codes=self._tissue_codes,
+        )
+        settled, equivalents = ssf_equivalent_results(
+            ready,
+            groups,
+            state.variable_results,
+            self._site_dictionary,
+            state.case_facts,
+            state.ssf_equivalents,
+            state.structured_data,
+        )
+        if settled:
+            return Command(goto="check_state", update={
+                "variable_results": settled, "ssf_equivalents": equivalents,
+            })
+        unneeded = discriminator_results(
+            ready, state.variable_results, self._site_dictionary, state.case_facts
+        )
+        if unneeded:
+            return Command(goto="check_state", update={"variable_results": unneeded})
+        ready = with_discriminator_variables(
+            ready, state.variable_results, self._site_dictionary, state.case_facts
         )
         if ready:
             # Extract only each group's still-pending variables, so structured-data
@@ -424,10 +614,12 @@ class OrchestratorAgent(BaseAgent):
         return Command(
             goto="check_state",
             update={"variable_results": resolve_leftovers(
-                state.target_variables,
+                groups,
                 state.variable_results,
                 state.note_corpus_descriptors,
                 state.case_facts,
+                stages=self._stages,
+                tissue_codes=self._tissue_codes,
             )},
         )
 
@@ -560,10 +752,52 @@ class OrchestratorAgent(BaseAgent):
 
     def finalize_case(self, state: CaseState) -> dict:
         """Flow Step 8. All variables are terminal (or a fatal blocker stopped the
-        run); roll the results into a review report flagging errors, invalid
-        extractions, and low-confidence values. ``to_case()`` then folds this into
-        the durable ``Case`` snapshot returned to the caller."""
-        return {"report": build_report(state.variable_results)}
+        run). First, each variable the notes didn't settle takes its default
+        code, where it has one the case's codes accept (``_default_code_results``).
+        Then the results roll into a review report flagging errors, invalid
+        extractions, low-confidence values, and more than one candidate gross
+        site. ``to_case()`` then folds this into the durable ``Case`` snapshot
+        returned to the caller."""
+        defaults = self._default_code_results(state)
+        report = build_report({**state.variable_results, **defaults}, state.case_facts)
+        if not defaults:
+            return {"report": report}
+        return {"report": report, "variable_results": defaults}
+
+    def _default_code_results(self, state: CaseState) -> dict[int, CaseVariableResult]:
+        """The ``DEFAULT_CODE`` results for the variables the notes didn't settle.
+
+        Applied here, after every variable is terminal, so case facts, gates and
+        stage release never see a default. Each candidate is scoped against the
+        final case facts, as ``plan_extraction`` scopes a group, and an SSF
+        equivalent keeps its schema's codes, so a default is offered only when
+        the case's own code list accepts it.
+        """
+        table = self._default_codes
+        if table is None:
+            return {}
+        ssf_item_ids = set(state.ssf_equivalents)
+        candidates = set(default_code_candidates(
+            state.variable_results, table, ssf_item_ids=ssf_item_ids
+        ))
+        if not candidates:
+            return {}
+        scoped: dict[int, VariableInfo] = {}
+        groups = with_ssf_equivalents(
+            state.target_variables, state.ssf_equivalents, self._site_dictionary
+        )
+        for group in groups:
+            wanted = [variable for variable in group.variables if variable.item_id in candidates]
+            if wanted:
+                group = self._scope_group(group.model_copy(update={"variables": wanted}), state.case_facts)
+                scoped.update((variable.item_id, variable) for variable in group.variables)
+        return default_code_results(
+            state.variable_results,
+            scoped,
+            table,
+            ssf_item_ids=ssf_item_ids,
+            validator=self._value_validator,
+        )
 
 
     # --- Public API ---
@@ -658,6 +892,9 @@ class OrchestratorAgent(BaseAgent):
             data_dictionary_digest=self._sha256_digest(self._data_dictionary_path),
             site_data_dictionary_digest=self._sha256_digest(
                 self._site_data_dictionary_path
+            ),
+            default_codes_digest=self._sha256_digest(
+                getattr(self, "_default_codes_path", None)
             ),
             prompt_digests=prompt_digests,
             cipoc_version=cipoc_version,
@@ -781,6 +1018,7 @@ class OrchestratorAgent(BaseAgent):
             structured_data=validated_input.structured_data,
         )
         graph_config = dict(config or {})
+        graph_config.setdefault("recursion_limit", run_recursion_limit(self._stages))
         configured_concurrency = graph_config.get("max_concurrency")
         if max_concurrency is not None:
             graph_config["max_concurrency"] = max_concurrency
@@ -824,6 +1062,7 @@ class OrchestratorAgent(BaseAgent):
                 description="Orchestrator",
                 target_groups=self._target_variables,
                 group_hierarchy=self._target_group_hierarchy,
+                tissue_codes=self._tissue_codes,
                 pause_before_summary=pause_before_summary,
                 event_observer=observe,
             )

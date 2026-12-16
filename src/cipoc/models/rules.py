@@ -56,11 +56,16 @@ class CaseFacts(BaseModel):
     Every field is optional; unknown facts widen scope, never narrow it.
     """
     primary_site: str | None = Field(default=None, description="ICD-O-3 topography code of the primary site, when known. Usually unknown while Primary Site is itself being extracted; prefer gross_primary_site in that case.")
-    gross_primary_site: str | None = Field(default=None, description="Tissue-level location of the primary from note characterization, e.g. 'breast' or 'left lung'. Coarser than primary_site and available before topography coding; used for scoping when primary_site is unknown.")
+    gross_primary_site: str | None = Field(default=None, description="GrossSite tissue of the primary from note characterization, e.g. 'breast'. Set only when there's exactly one candidate tissue. Coarser than primary_site and available before topography coding; used for scoping when primary_site is unknown.")
+    candidate_gross_sites: list[str] = Field(default_factory=list, description="GrossSite tissues the notes point to, used as OR for scoping when primary_site is unknown. Empty when the notes name no tissue or any mention's tissue is 'unspecified'.")
     histology: str | None = Field(default=None, description="ICD-O-3 morphology code, when known.")
+    candidate_histology_families: list[str] = Field(default_factory=list, description="3-digit histology families chosen in the extractor's family step, used as OR for scoping when histology isn't coded. Empty when the block fallback ran or no family was chosen.")
     behavior: str | None = Field(default=None, description="ICD-O-3 behavior code, when known.")
     sex: str | None = Field(default=None, description="Patient sex, when known.")
     date_of_diagnosis: str | None = Field(default=None, description="Date of diagnosis as recorded; parse leniently for comparisons.")
+    schema_discriminator_1: str | None = Field(default=None, description="Schema Discriminator 1 (3926), when coded. It picks among EOD schemas that share a site and histology; unknown, it matches every one.")
+    schema_discriminator_2: str | None = Field(default=None, description="Schema Discriminator 2 (3927), when coded, like schema_discriminator_1.")
+    cs_site_specific_factor_25: str | None = Field(default=None, description="CS Site-Specific Factor 25 (2879), when coded: the discriminator CS and TNM schemas use before 2018.")
 
 
 class ScopingReviewReason(str, Enum):

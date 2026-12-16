@@ -2,12 +2,14 @@ import json
 import re
 from datetime import date
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Mapping
 
 from cipoc.models import VariableInfo, VariableGroupInfo, VariableOutput
 
+from .scoping import HISTOLOGY_ITEM, scoped_item_codes
+
 if TYPE_CHECKING:
-    from cipoc.models import CaseFacts
+    from cipoc.models import CaseFacts, ScopingDictionary
 
 
 _ENTRY_FIELD_MAP = {
@@ -127,10 +129,14 @@ class VariableValueValidator:
                 f"Expected item ID {variable.item_id}, received {candidate.item_id}."
             )
 
-        value = candidate.value
-        if value is None:
-            return errors
+        if candidate.value is not None:
+            errors.extend(self.value_errors(variable, candidate.value))
+        return errors
 
+    def value_errors(self, variable: VariableInfo, value: str) -> list[str]:
+        """What's wrong with ``value`` as a code for ``variable``; empty when it's valid."""
+        self.preflight(variable)
+        errors: list[str] = []
         if not value.strip():
             errors.append("Value must not be empty; use null for an undetermined value.")
         if not self._is_free_text(variable) and any(character.isspace() for character in value):
@@ -186,6 +192,10 @@ class VariableValueValidator:
         ):
             return None
         tokens = [token.strip() for token in declaration.split(",")]
+        # The CS items, such as CS Tumor Size (2800, "000-999 (site-specific)"),
+        # note that their codes mean different things in each CS schema. The
+        # range before the note is still the domain.
+        tokens = [re.sub(r"\s*\(site-specific\)$", "", token, flags=re.IGNORECASE) for token in tokens]
         # These describe representation, not extra allowable literals. A broad
         # descriptor must never override an accompanying concrete code domain.
         descriptors = {"alphanumeric", "numeric", "digits", "free text", "text"}
@@ -306,50 +316,12 @@ def _entry_codes(entry: dict | None):
     return _MISSING
 
 
-def _overlay_site_codes(item_entry: dict | None, site_entry: dict | None) -> dict | None:
-    site_codes = _entry_codes(site_entry)
-    if site_codes is _MISSING:
+def _overlay_site_codes(item_entry: dict | None, site_codes: dict | None) -> dict | None:
+    if site_codes is None:
         return item_entry
     merged = dict(item_entry or {})
     merged["allowed_codes"] = site_codes
     return merged
-
-
-def resolve_site_key(case_facts: "CaseFacts | None", site_dictionary: dict) -> str | None:
-    """Resolve case facts to a top-level key present in the site dictionary."""
-    if case_facts is None:
-        return None
-
-    raw_primary_site = (case_facts.primary_site or "").strip().upper()
-    primary_site = raw_primary_site.replace(".", "")
-    if re.fullmatch(r"C[0-9]{2}\.?[0-9]", raw_primary_site) and primary_site < "C809":
-        for key, entries in site_dictionary.items():
-            site_codes = _entry_codes(entries.get("400"))
-            if site_codes is not _MISSING:
-                site_codes = _normalize_code_descriptions(site_codes)
-            if isinstance(site_codes, dict) and _domain_contains(_parse_code_domain(list(site_codes)), primary_site):
-                return key
-        # An informative coded primary outranks conflicting gross-site inference,
-        # even when only base metadata is available for that primary.
-        return None
-
-    if case_facts.primary_site:
-        # An explicit unknown or malformed primary must not be narrowed by gross site.
-        return None
-
-    if case_facts.gross_primary_site:
-        gross_site = " ".join(
-            re.sub(r"[^a-z0-9]+", " ", case_facts.gross_primary_site.casefold()).split()
-        )
-        matches = [
-            key
-            for key in site_dictionary
-            if " ".join(key.casefold().replace("_", " ").split()) in gross_site
-        ]
-        if matches:
-            return max(matches, key=len)
-
-    return None
 
 
 def _variable_info(item_id: int, item_entry: dict | None) -> VariableInfo:
@@ -375,80 +347,165 @@ def _variable_info(item_id: int, item_entry: dict | None) -> VariableInfo:
     return VariableInfo(item_id=item_id, **fields)
 
 
-def lookup_variable_info(
-    item_id: int,
-    data_dictionary_path: str | Path,
-    *,
-    site_data_dictionary_path: str | Path | None = None,
-    case_facts: "CaseFacts | None" = None,
-) -> VariableInfo:
-    """Look up NAACCR variable metadata by item ID from a JSON data dictionary.
+def load_data_dictionary(data_dictionary_path: str | Path | None) -> dict:
+    """Read the NAACCR data dictionary as a JSON object keyed by item ID as a string.
 
-    Use this tool when you need the name, description, required value format,
-    and valid coding values for a specific NAACCR data item. The data dictionary
-    must be a JSON object keyed by item ID as a string.
-
-    Args:
-        item_id: NAACCR item ID number to look up.
-        data_dictionary_path: Path to the NAACCR data dictionary JSON file.
-        site_data_dictionary_path: Optional tissue-keyed dictionary whose code
-            descriptions override the NAACCR entry.
-        case_facts: Facts used to select a tissue from the site dictionary.
-
-    Returns:
-        Variable metadata. Unknown item IDs raise ValueError.
+    An ``{"items": [...]}`` export is re-keyed by each item's ``item_number``.
     """
-    with open(data_dictionary_path, "r") as f:
-        data_dictionary = json.load(f)
-
-    item_entry = data_dictionary.get(str(item_id))
-    if not item_entry:
-        raise ValueError(f"No entry exists in the data dictionary for item {item_id}.")
-    if site_data_dictionary_path is not None:
-        with open(site_data_dictionary_path, "r") as f:
-            site_dictionary = json.load(f)
-        site = resolve_site_key(case_facts, site_dictionary)
-        site_entry = site_dictionary.get(site, {}).get(str(item_id)) if site else None
-        item_entry = _overlay_site_codes(item_entry, site_entry)
-
-    return _variable_info(item_id, item_entry)
-
-
-def build_variable_group(
-    item_ids: int | list[int],
-    data_dictionary_path: str | Path | None,
-    *,
-    case_facts: "CaseFacts | None" = None,
-    site_data_dictionary_path: str | Path | None = None,
-) -> VariableGroupInfo:
-    """Build NAACCR variable metadata with optional tissue-specific code tables."""
     if data_dictionary_path is None:
         raise ValueError("Cannot retrieve variable information. Please supply a data dictionary path.")
-
-    if isinstance(item_ids, int):
-        item_ids = [item_ids]
 
     with open(data_dictionary_path, "r") as f:
         data_dictionary = json.load(f)
 
     if "items" in data_dictionary:
         data_dictionary = {str(item["item_number"]): item for item in data_dictionary["items"]}
+    return data_dictionary
 
-    site_dictionary: dict = {}
-    if site_data_dictionary_path is not None:
-        with open(site_data_dictionary_path, "r") as f:
-            site_dictionary = json.load(f)
-    site = resolve_site_key(case_facts, site_dictionary)
+
+def histology_pairs(data_dictionary: dict) -> dict[str, str]:
+    """Histology (522)'s code/behavior pairs and descriptions, uncollapsed.
+
+    The NAACCR entry lists each 4-digit code once per behavior ('8500/2',
+    '8500/3'). Validation collapses them to the stored 4 digits, but histology
+    scoping offers pairs, since one pair codes both 522 and Behavior (523).
+    """
+    codes = _normalize_code_descriptions(_entry_codes(data_dictionary.get(str(HISTOLOGY_ITEM))))
+    if not isinstance(codes, dict) or not codes or not all(_MORPHOLOGY_KEY.fullmatch(code) for code in codes):
+        raise ValueError(
+            f"The data dictionary's item {HISTOLOGY_ITEM} has no code/behavior pairs like '8500/3'."
+        )
+    return dict(codes)
+
+
+def lookup_variable_info(
+    item_id: int,
+    data_dictionary: dict,
+    *,
+    site_dictionary: "ScopingDictionary | None" = None,
+    case_facts: "CaseFacts | None" = None,
+) -> VariableInfo:
+    """Look up NAACCR variable metadata by item ID from a loaded data dictionary.
+
+    Use this tool when you need the name, description, required value format,
+    and valid coding values for a specific NAACCR data item.
+
+    Args:
+        item_id: NAACCR item ID number to look up.
+        data_dictionary: NAACCR data dictionary from ``load_data_dictionary``.
+        site_dictionary: Optional scoping dictionary whose codes for the case
+            replace the NAACCR entry's.
+        case_facts: Facts that pick the tissue and staging schemas.
+
+    Returns:
+        Variable metadata. Unknown item IDs raise ValueError.
+    """
+    item_entry = data_dictionary.get(str(item_id))
+    if not item_entry:
+        raise ValueError(f"No entry exists in the data dictionary for item {item_id}.")
+    if site_dictionary is not None:
+        scoped = scoped_item_codes(site_dictionary, case_facts, [item_id])
+        item_entry = _overlay_site_codes(item_entry, scoped.get(item_id))
+
+    return _variable_info(item_id, item_entry)
+
+
+def build_variable_group(
+    item_ids: int | list[int],
+    data_dictionary: dict,
+    *,
+    case_facts: "CaseFacts | None" = None,
+    site_dictionary: "ScopingDictionary | None" = None,
+    schema_codes: Mapping[int, dict[str, str]] | None = None,
+) -> VariableGroupInfo:
+    """Build NAACCR variable metadata, with codes scoped to the case when a
+    scoping dictionary is given.
+
+    ``schema_codes`` gives items a staging schema's own codes, such as a CS
+    Site-Specific Factor's or a schema discriminator's table, in place of
+    NAACCR's and the scoping. They apply before the metadata is checked, since
+    v25 gives the discriminators no code domain of their own.
+    """
+    if isinstance(item_ids, int):
+        item_ids = [item_ids]
+
+    item_ids = sorted(set(item_ids))
+    scoped = (
+        scoped_item_codes(site_dictionary, case_facts, item_ids)
+        if site_dictionary is not None
+        else {}
+    )
+    scoped.update(schema_codes or {})
 
     item_info = []
-    for item_id in sorted(set(item_ids)):
+    for item_id in item_ids:
         item_entry = data_dictionary.get(str(item_id))
         if not item_entry:
             raise ValueError(f"No entry exists in the data dictionary for item {item_id}.")
-        site_entry = site_dictionary.get(site, {}).get(str(item_id)) if site else None
-        item_entry = _overlay_site_codes(item_entry, site_entry)
+        item_entry = _overlay_site_codes(item_entry, scoped.get(item_id))
         variable = _variable_info(item_id, item_entry)
         VariableValueValidator().preflight(variable)
         item_info.append(variable)
 
     return VariableGroupInfo(variables=item_info)
+
+
+def overlay_schema_variable(variable: VariableInfo, schema_variable: VariableInfo) -> VariableInfo:
+    """The NAACCR ``variable`` under a staging schema's own name, description and
+    codes, as ``ssf_variable`` gives them for a CS Site-Specific Factor.
+
+    The NAACCR entry keeps its type, length, format and allowable values. Its
+    coding instructions are dropped: for an SSF they only say the meaning differs
+    by schema, which the schema's own description replaces. The result is
+    checked like any other variable's metadata.
+    """
+    overlaid = variable.model_copy(update={
+        "name": schema_variable.name,
+        "description": schema_variable.description,
+        "valid_codes": schema_variable.valid_codes,
+        "coding_instructions": None,
+    })
+    VariableValueValidator().preflight(overlaid)
+    return overlaid
+
+
+# What a scoped Histology (522) shows in prompts in place of its code list. The
+# full list alone is about 33k tokens; the family and code steps offer the part
+# that fits the case.
+HISTOLOGY_STEPS_NOTE = (
+    "Chosen through the histology family and code steps; the full code list isn't shown."
+)
+_PROMPT_EXCLUDE = {"histology_scope"}
+
+
+def prompt_variable(variable: VariableInfo, offered: dict[str, str] | None = None) -> VariableInfo:
+    """The variable as prompts show it, without its histology scope.
+
+    A variable with a histology scope shows ``offered``, the codes the code step
+    offered, as its valid codes, or a note when nothing has been offered yet. Any
+    other variable is returned unchanged, so it renders as it always has.
+    """
+    if variable.histology_scope is None:
+        return variable
+    return variable.model_copy(update={
+        "histology_scope": None,
+        "valid_codes": dict(offered) if offered else HISTOLOGY_STEPS_NOTE,
+    })
+
+
+def variable_prompt_json(variable: VariableInfo, offered: dict[str, str] | None = None) -> str:
+    """``prompt_variable`` serialized for a prompt."""
+    return prompt_variable(variable, offered).model_dump_json(exclude=_PROMPT_EXCLUDE)
+
+
+def variable_prompt_dict(variable: VariableInfo, offered: dict[str, str] | None = None) -> dict:
+    """``prompt_variable`` as a dict, for prompts that embed it in a larger object."""
+    return prompt_variable(variable, offered).model_dump(exclude=_PROMPT_EXCLUDE)
+
+
+def variable_group_prompt_json(group: VariableGroupInfo) -> str:
+    """The group serialized for a prompt, each variable through ``prompt_variable``."""
+    shown = group.model_copy(
+        update={"variables": [prompt_variable(variable) for variable in group.variables]}
+    )
+    return shown.model_dump_json(exclude={"variables": {"__all__": _PROMPT_EXCLUDE}})

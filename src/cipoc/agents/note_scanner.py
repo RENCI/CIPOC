@@ -16,9 +16,15 @@ from cipoc.models import (
     ConfidenceLevel,
     ConceptWithEvidence,
     CONCEPT_DESCRIPTIONS,
+    DiagnosticCertainty,
+    GrossSite,
+    MentionBehavior,
     TextSpan,
+    behavior_field,
     confidence_field,
+    diagnostic_certainty_field,
 )
+from cipoc.tools import is_diagnosed_malignant
 from cipoc.utils import CipocConfig, run_with_progress
 from cipoc.prompts.note_scanner import (
     NOTE_SCANNER_SYSTEM_PROMPT,
@@ -57,8 +63,16 @@ def concept_findings_model(
     )
 
 
+class CancerMentionFinding(CancerMention):
+    """Scanner output for one mention, requiring the fields the saved model defaults for old artifacts
+    and choosing the tissue from the vocabulary the saved model keeps as a string."""
+    affected_tissue: GrossSite = Field(description="Primary organ or tissue affected, as its ICD-O-3 topography group. {'unspecified': the mention names no tissue; 'unknown_primary_site': the notes call the primary site unknown; 'colon': colorectal with no segment named; 'uterus': endometrium; 'female_genital_organ': fallopian tube, not 'ovary'; 'liver': intrahepatic bile duct, not 'biliary_tract'; 'parotid_gland': parotid, not 'major_salivary_gland'; 'other_endocrine_gland': pituitary; 'spinal_cord_and_cranial_nerves': acoustic neuroma; 'heart_mediastinum_and_pleura': pleura; 'hematopoietic_system': spleen; 'urinary_system': urethra}")
+    behavior: MentionBehavior = behavior_field()
+    diagnostic_certainty: DiagnosticCertainty = diagnostic_certainty_field()
+
+
 class CancerMentions(BaseModel):
-    mentions: list[CancerMention] = Field(description="List of cancer mentions; empty if no cancer is mentioned.")
+    mentions: list[CancerMentionFinding] = Field(description="List of neoplasm mentions, including masses, nodules, and lesions that could be neoplasms; empty if the note mentions none.")
 
 
 class NoteSummary(BaseModel):
@@ -68,7 +82,7 @@ class NoteSummary(BaseModel):
 
 class ScannerOutput(BaseModel):
     concepts: dict[str, ConceptWithEvidence] | None = Field(default=None, description="Per-concept presence/evidence findings keyed by concept name.")
-    cancer_status: set[CancerStatus] | None = Field(default=None, description="Distinct temporality statuses across all cancer mentions in the note. `None` when no cancer is present.")
+    cancer_status: set[CancerStatus] | None = Field(default=None, description="Distinct temporality statuses across the note's definite or probable malignant mentions. `None` when the note has none.")
     summary: str | None = Field(default=None, description="Summary of clinical note.")
     flags: list[str] | None = Field(default=None, description="Keywords associated with the note contents for search.")
     cancer_mentions: list[CancerMention] | None = Field(default=None, description="List of cancer mentions.")
@@ -79,8 +93,8 @@ class ScannerState(ScannerInput, ScannerOutput):
 
 
 class NoteScannerAgent(BaseAgent):
-    """Scans a single clinical note: gates on cancer presence, then fans out to
-    summarization and cancer-mention extraction."""
+    """Scans a single clinical note: summarizes it, detects concepts, then gates
+    mention extraction on cancer or neoplasm presence."""
     _state = ScannerState
     _input_schema = ScannerInput
     _output_schema = ScannerOutput
@@ -118,12 +132,16 @@ class NoteScannerAgent(BaseAgent):
                 ] if finding.presence else [],
             )
 
-        # Every non-cancer concept is cancer-specific by definition. Preserve
+        # Every concept but neoplasm is cancer-specific by definition. Preserve
         # the broad cancer gate when treatment is the note's only cancer signal.
+        # A neoplasm can be benign, so it never implies cancer.
         cancer = concepts["cancer"]
         if not cancer.presence:
             implied_by = next(
-                (finding for name, finding in concepts.items() if name != "cancer" and finding.presence),
+                (
+                    finding for name, finding in concepts.items()
+                    if name not in ("cancer", "neoplasm") and finding.presence
+                ),
                 None,
             )
             if implied_by is not None:
@@ -143,17 +161,23 @@ class NoteScannerAgent(BaseAgent):
         response = self.agent.structured(
             CancerMentions, state.messages + [HumanMessage(CANCER_MENTIONS_PROMPT)]
         )
-        # Roll the per-mention temporality up to a note-level set (empty -> None).
+        mentions = [CancerMention.model_validate(m.model_dump()) for m in response.mentions]
+        # Roll the definite or probable malignant mentions' temporality up to a
+        # note-level set (empty -> None). Every mention is still saved.
         return {
-            "cancer_mentions": response.mentions,
-            "cancer_status": {m.status for m in response.mentions} or None,
+            "cancer_mentions": mentions,
+            "cancer_status": {m.status for m in mentions if is_diagnosed_malignant(m)} or None,
         }
 
     @staticmethod
     def cancer_gate(state: ScannerState) -> str:
-        """Gate function: detail cancer mentions if the cancer concept is present, else stop."""
-        cancer = (state.concepts or {}).get("cancer")
-        return "get_cancer_mentions" if cancer and cancer.presence else END
+        """Gate function: detail mentions if the cancer or neoplasm concept is present, else stop."""
+        concepts = state.concepts or {}
+        present = any(
+            concept is not None and concept.presence
+            for concept in (concepts.get("cancer"), concepts.get("neoplasm"))
+        )
+        return "get_cancer_mentions" if present else END
 
     # --- Graph wiring (compiled once per instance) ---
     def _wire_graph(self, workflow: StateGraph) -> None:

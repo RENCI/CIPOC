@@ -31,10 +31,13 @@ from cipoc.models import (
     CaseFacts,
     ClinicalNote,
     CONCEPT_DESCRIPTIONS,
+    ExtractionStop,
+    HistologySelection,
     OrchestratorRunError,
     OrchestratorRunFailure,
     OrchestratorRunResult,
     ProcessedClinicalNote,
+    ReviewFlagType,
     RunObservability,
     SiteApplicability,
     TargetGroup,
@@ -45,7 +48,7 @@ from cipoc.models import (
 from cipoc.models.observability import ObservabilityIssue
 from cipoc.utils import ObservabilityCollector
 
-from tests.fake_orchestrator import Outcome, Script, build_fake_orchestrator
+from tests.fake_orchestrator import SCOPING_DICTIONARY, Outcome, Script, build_fake_orchestrator, histology_pair_codes, primary_site_codes
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -79,6 +82,8 @@ class _ScannerModel(BaseChatModel):
 
     model_name: str = "offline-scanner"
     before_call: Callable | None = Field(default=None, exclude=True, repr=False)
+    # Per note: (status, tissue) for a definite malignant mention, or
+    # (status, tissue, behavior, diagnostic_certainty).
     tissues: dict = Field(default_factory=dict, exclude=True)
     calls: list = Field(default_factory=list, exclude=True)
 
@@ -114,8 +119,12 @@ class _ScannerModel(BaseChatModel):
                 {
                     "presence": True, "confidence": "high", "evidence": evidence,
                     "status": status, "affected_tissue": tissue, "metastasis": False,
+                    "behavior": behavior, "diagnostic_certainty": certainty,
                 }
-                for status, tissue in self.tissues.get(note.note_id, [("current", "breast")])
+                for status, tissue, behavior, certainty in (
+                    (*mention, "malignant", "definite")[:4]
+                    for mention in self.tissues.get(note.note_id, [("current", "breast")])
+                )
             ]}
         else:
             answer = {
@@ -132,8 +141,8 @@ class _ScannerModel(BaseChatModel):
         ))])
 
 
-def _agent(*, model=None, groups=None):
-    agent = build_fake_orchestrator(Script(outcomes={400: Outcome(value="C504")}))
+def _agent(*, model=None, groups=None, outcomes=None):
+    agent = build_fake_orchestrator(Script(outcomes=outcomes or {400: Outcome(value="C504")}))
     agent._target_variables = groups if groups is not None else [_group()]
     agent._target_group_hierarchy = []
     scanner = object.__new__(NoteScannerAgent)
@@ -231,21 +240,22 @@ class OrchestratorRemediationTests(unittest.TestCase):
     def _dictionaries(self, agent):
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
         base = {
+            "390": {"item_name": "Date of Diagnosis", "item_length": 8,
+                    "item_data_type": "date", "format": "YYYYMMDD"},
             "400": {"item_name": "Primary Site", "item_length": 4,
-                    "allowed_codes": {"C504": "Breast", "C349": "Lung", "C693": "Choroid"}},
+                    "allowed_codes": primary_site_codes()},
             "410": {"item_name": "Laterality", "item_length": 1,
                     "allowed_codes": {"0": "Base only", "1": "Breast", "2": "Lung"}},
-        }
-        site = {
-            "breast": {"400": {"allowed_codes": {"C504": "Breast"}},
-                       "410": {"allowed_codes": {"1": "Breast"}}},
-            "lung": {"400": {"allowed_codes": {"C349": "Lung"}},
-                     "410": {"allowed_codes": {"2": "Lung"}}},
+            "3843": {"item_name": "Grade Clinical", "item_length": 1,
+                     "allowed_codes": {"1": "Base G1", "9": "Base unknown"}},
+            "522": {"item_name": "Histologic Type ICD-O-3", "item_length": 4,
+                    "allowed_codes": histology_pair_codes()},
+            "523": {"item_name": "Behavior Code ICD-O-3", "item_length": 1,
+                    "allowed_codes": {"0": "Benign", "1": "Borderline", "2": "In situ", "3": "Malignant"}},
         }
         agent._data_dictionary_path = directory / "base.json"
-        agent._site_data_dictionary_path = directory / "site.json"
+        agent._site_data_dictionary_path = SCOPING_DICTIONARY
         agent._data_dictionary_path.write_text(json.dumps(base), encoding="utf-8")
-        agent._site_data_dictionary_path.write_text(json.dumps(site), encoding="utf-8")
         # Restore the real scoping method stubbed by the dashboard fixture.
         del agent._scope_group
 
@@ -369,24 +379,29 @@ class OrchestratorRemediationTests(unittest.TestCase):
 
     def test_coded_primary_beats_breast_mentions_in_characterization_scope_and_planning(self):
         agent = _agent(groups=[
-            _group(), _group("laterality", (410,), stage="dependent"),
+            _group(item_ids=(400, 390, 522)), _group("grade", (3843,), stage="dependent"),
             _group("breast-only", (420,), stage="dependent",
                    applies_to=SiteApplicability(gross_primary_sites=["breast"])),
         ])
         self._dictionaries(agent)
-        agent._extractor._script.outcomes[410] = Outcome(value="2")
+        agent._extractor._script.outcomes[3843] = Outcome(value="2")
         with patch.object(agent._extractor, "run", wraps=agent._extractor.run) as extract:
-            result = agent.run([_note().model_dump()], {400: "C349"}, progress=False)
+            result = agent.run(
+                [_note().model_dump()], {400: "C349", 390: "20200115", 522: "8070"}, progress=False,
+            )
         self.assertEqual(result.case.case_facts.primary_site, "C349")
         self.assertIsNone(result.case.case_facts.gross_primary_site)
         self.assertEqual(result.corpus.note_corpus_descriptors.affected_tissues, {"current": {"breast"}})
         self.assertEqual(result.case.variable_results[420].status, VariableStatus.NOT_APPLICABLE)
         extract.assert_called_once()
-        self.assertEqual(extract.call_args.args[0].requested_variables.variables[0].valid_codes, {"2": "Lung"})
+        # Grade takes the EOD lung schema's codes, not breast's Nottingham grades.
+        grade = extract.call_args.args[0].requested_variables.variables[0].valid_codes
+        self.assertEqual(set(grade), {"1", "2", "3", "4", "9"})
+        self.assertEqual(grade["1"], "G1: Well differentiated")
 
     def test_unresolved_current_tissue_does_not_narrow_or_fall_back_to_history(self):
         model = _ScannerModel(tissues={"note-A": [
-            ("current", "left breast"), ("current", "unclassified integument"),
+            ("current", "breast"), ("current", "unspecified"),
             ("historical", "breast"),
         ]})
         agent = _agent(model=model)
@@ -396,31 +411,125 @@ class OrchestratorRemediationTests(unittest.TestCase):
         self.assertIsNone(result.case.case_facts.gross_primary_site)
         self.assertEqual(
             set(extract.call_args.args[0].requested_variables.variables[0].valid_codes),
-            {"C504", "C349", "C693"},
+            set(primary_site_codes()),
         )
         self.assertEqual(result.corpus.note_corpus_descriptors.affected_tissues["current"],
-                         {"left breast", "unclassified integument"})
+                         {"breast", "unspecified"})
 
-    def test_recognized_breast_aliases_still_narrow(self):
-        model = _ScannerModel(tissues={"note-A": [("current", "left breast"), ("current", "right breast")]})
+    def test_two_current_tissues_narrow_to_their_union_plus_unknown_primary(self):
+        model = _ScannerModel(tissues={"note-A": [("current", "breast"), ("current", "ovary")]})
         agent = _agent(model=model)
         self._dictionaries(agent)
         with patch.object(agent._extractor, "run", wraps=agent._extractor.run) as extract:
             result = agent.run([_note().model_dump()], progress=False)
-        self.assertEqual(result.case.case_facts.gross_primary_site, "breast")
-        self.assertEqual(extract.call_args.args[0].requested_variables.variables[0].valid_codes, {"C504": "Breast"})
+        facts = result.case.case_facts
+        self.assertEqual((facts.candidate_gross_sites, facts.gross_primary_site), (["breast", "ovary"], None))
+        self.assertEqual(
+            set(extract.call_args.args[0].requested_variables.variables[0].valid_codes),
+            {code for code in primary_site_codes() if code[:3] in ("C50", "C56")} | {"C809"},
+        )
+        restored = OrchestratorRunResult.model_validate_json(result.model_dump_json())
+        self.assertEqual(restored.case.case_facts.candidate_gross_sites, ["breast", "ovary"])
+        site_flags = [
+            flag for flag in restored.case.report.flags
+            if flag.flag_type == ReviewFlagType.MULTIPLE_CANDIDATE_SITES
+        ]
+        self.assertEqual([flag.item_id for flag in site_flags], [400])
 
-    def test_known_primary_without_site_dictionary_never_falls_back_to_gross_breast(self):
+    def _histology_run(self, histology_outcome, date_of_diagnosis=None):
+        outcomes = {400: Outcome(value="C504"), 522: histology_outcome, 523: Outcome(value="3")}
+        if date_of_diagnosis is not None:
+            outcomes[390] = Outcome(value=date_of_diagnosis)
+        agent = _agent(
+            groups=[
+                _group(item_ids=(400,) if date_of_diagnosis is None else (390, 400)),
+                _group("histology", (522, 523), stage="histology", extract_as_group=True),
+            ],
+            outcomes=outcomes,
+        )
+        self._dictionaries(agent)
+        with patch.object(agent._extractor, "run", wraps=agent._extractor.run) as extract:
+            result = agent.run([_note().model_dump()], progress=False)
+        histology_input = extract.call_args_list[-1].args[0]
+        scope = {variable.item_id: variable for variable in histology_input.requested_variables.variables}[522].histology_scope
+        return result, scope
+
+    def test_histology_off_the_sites_list_is_flagged_and_its_scope_stays_out_of_the_artifact(self):
+        result, scope = self._histology_run(Outcome(value="9120", histology=HistologySelection(
+            blocks=["912-916"], reasoning="Angiosarcoma; no breast family fit.", listed=False,
+        )))
+        # The coded breast site picked the breast list for the histology steps.
+        self.assertEqual(scope.site_group, "breast")
+        self.assertIn("9120/3", {pair for codes in scope.family_codes.values() for pair in codes})
+
+        artifact = result.model_dump_json()
+        restored = OrchestratorRunResult.model_validate_json(artifact)
+        self.assertEqual(
+            [(flag.item_id, flag.flag_type) for flag in restored.case.report.flags],
+            [(522, ReviewFlagType.UNLISTED_SITE_HISTOLOGY)],
+        )
+        self.assertIn("9120/3", restored.case.report.flags[0].detail)
+        # The block fallback chooses no families.
+        self.assertEqual(restored.case.case_facts.candidate_histology_families, [])
+        self.assertEqual(restored.case.variable_results[522].extraction.histology.blocks, ["912-916"])
+        # The scope's lists are for the extractor only, never the saved run. The
+        # saved config groups carry an empty scope field.
+        for key in ("family_codes", "block_codes", '"histology_scope":{'):
+            self.assertNotIn(key, artifact)
+
+    def test_a_2012_diagnosis_offers_only_the_histology_cs_accepts(self):
+        def offered(scope):
+            return {pair for codes in (*scope.family_codes.values(), *scope.block_codes.values()) for pair in codes}
+
+        selection = HistologySelection(families=["850"], reasoning="Invasive ductal carcinoma.", listed=True)
+        _, unknown_year = self._histology_run(Outcome(value="8500", histology=selection))
+        result, cs = self._histology_run(Outcome(value="8500", histology=selection), date_of_diagnosis="20120315")
+
+        # 390 is coded in the initial stage, before the histology group is scoped.
+        self.assertEqual(result.case.case_facts.date_of_diagnosis, "20120315")
+        self.assertEqual(cs.site_group, "breast")
+        # CS (2004-2015) rejects solid papillary carcinoma and NUT carcinoma.
+        self.assertTrue({"8509/3", "8023/3"} <= offered(unknown_year))
+        self.assertTrue({"8509/3", "8023/3"}.isdisjoint(offered(cs)))
+        self.assertIn("8500/3", offered(cs))
+
+    def test_histology_on_the_sites_list_sets_candidate_families_and_no_flag(self):
+        result, _ = self._histology_run(Outcome(value="8500", histology=HistologySelection(
+            families=["850"], reasoning="Invasive ductal carcinoma.", listed=True,
+        )))
+        restored = OrchestratorRunResult.model_validate_json(result.model_dump_json())
+        self.assertEqual(restored.case.report.flags, [])
+        self.assertEqual(restored.case.case_facts.candidate_histology_families, ["850"])
+
+    def test_current_benign_meningioma_does_not_narrow_to_a_historical_breast_cancer(self):
+        model = _ScannerModel(tissues={"note-A": [
+            ("current", "meninges", "benign", "definite"), ("historical", "breast"),
+        ]})
+        agent = _agent(model=model)
+        self._dictionaries(agent)
+        with patch.object(agent._extractor, "run", wraps=agent._extractor.run) as extract:
+            result = agent.run([_note().model_dump()], progress=False)
+        facts = result.case.case_facts
+        self.assertEqual((facts.candidate_gross_sites, facts.gross_primary_site), ([], None))
+        self.assertEqual(
+            set(extract.call_args.args[0].requested_variables.variables[0].valid_codes),
+            set(primary_site_codes()),
+        )
+
+    def test_coded_primary_scopes_by_its_own_tissue_never_the_gross_breast(self):
         agent = _agent()
         self._dictionaries(agent)
+        eye = {code for code in primary_site_codes() if code.startswith("C69")}
         # A later coded primary can coexist with an earlier gross-site inference.
         for primary in ("C693", "C69.3"):
             with self.subTest(primary=primary):
                 scoped = agent._scope_group(
-                    _group(item_ids=(410,)),
+                    _group(item_ids=(400, 410)),
                     CaseFacts(primary_site=primary, gross_primary_site="breast"),
                 )
-                self.assertEqual(scoped.variables[0].valid_codes,
+                site, laterality = scoped.variables
+                self.assertEqual(set(site.valid_codes), eye | {"C809"})
+                self.assertEqual(laterality.valid_codes,
                                  {"0": "Base only", "1": "Breast", "2": "Lung"})
 
     def test_fingerprint_projects_before_serialization_and_ignores_auth_only_changes(self):
@@ -475,7 +584,7 @@ class OrchestratorRemediationTests(unittest.TestCase):
 
     def test_actual_result_is_1_1_and_legacy_1_0_remains_readable(self):
         result = _agent().run([_note().model_dump()], {400: "C349"}, progress=False)
-        self.assertEqual(result.schema_version, "1.2")
+        self.assertEqual(result.schema_version, "1.4")
         restored = OrchestratorRunResult.model_validate_json(result.model_dump_json())
         self.assertEqual(restored, result)
         legacy = result.model_dump(mode="json")
@@ -599,7 +708,7 @@ class OrchestratorRemediationTests(unittest.TestCase):
         self.assertIs(error.__cause__, original)
         self.assertIn("synchronized_scan", [frame.name for frame in traceback.extract_tb(original.__traceback__)])
         failure = error.failure
-        self.assertEqual(failure.schema_version, "1.2")
+        self.assertEqual(failure.schema_version, "1.4")
         self.assertEqual(failure.error, "RuntimeError: original fanout scanner failure")
         self.assertEqual(failure.run.status, "failed")
         self.assertNotIn("case", failure.model_dump())
@@ -696,6 +805,211 @@ class OrchestratorRemediationTests(unittest.TestCase):
             return
         self._fanout_failure(during_teardown=True, snapshot_failure=True)
 
+
+
+class ReportabilityCheckpointOneTests(unittest.TestCase):
+    """Checkpoint 1 stops non-reportable cases in characterize_corpus, as a normal outcome."""
+
+    def _run(self, tissues, *, notes=None, structured_data=None, groups=None):
+        notes = notes or [_note()]
+        agent = _agent(model=_ScannerModel(tissues=tissues), groups=groups)
+        with patch.object(agent._extractor, "run", wraps=agent._extractor.run) as extract:
+            result = agent.run([note.model_dump() for note in notes], structured_data, progress=False)
+        return result, extract
+
+    def assertStopped(self, result, extract):
+        """Each closed variable has only the flag; the case holds the evidence once."""
+        self.assertIsInstance(result, OrchestratorRunResult)
+        self.assertEqual(result.run.status, "completed")
+        self.assertIsNone(result.case.fatal_blocker)
+        extract.assert_not_called()
+        for variable in result.case.variable_results.values():
+            if variable.status != VariableStatus.STRUCTURED_DATA:
+                self.assertEqual(variable.status, VariableStatus.NOT_APPLICABLE)
+                self.assertEqual(variable.stopped_by, ExtractionStop.NOT_REPORTABLE)
+                self.assertIsNone(variable.reason)
+        stop = result.case.reportability_stop
+        self.assertEqual(stop.checkpoint, 1)
+        self.assertTrue(stop.reason.startswith("Not reportable:"), stop.reason)
+        return stop.reason
+
+    def assertContinued(self, result, extract):
+        extract.assert_called_once()
+        self.assertEqual(result.case.variable_results[400].status, VariableStatus.EXTRACTED)
+        self.assertIsNone(result.case.reportability_stop)
+
+    def test_no_mentions_closes_every_variable_and_completes(self):
+        result, extract = self._run(
+            {"note-A": []}, groups=[_group(), _group("dependent", (410, 420), stage="dependent")]
+        )
+        reason = self.assertStopped(result, extract)
+        self.assertEqual(set(result.case.variable_results), {400, 410, 420})
+        self.assertEqual(reason, "Not reportable: no note mentions a neoplasm.")
+        self.assertIsNotNone(result.case.report)
+
+    def test_lone_lung_nodule_stops_citing_its_note_and_evidence(self):
+        note = ClinicalNote(note_id="note-A", date="2026-09-01", note_type="Radiology",
+                            content="4 mm nodule in the right upper lobe.")
+        result, extract = self._run({"note-A": [("current", "lung", "unknown", "definite")]}, notes=[note])
+        reason = self.assertStopped(result, extract)
+        self.assertIn("note note-A (lung, behavior unknown, definite)", reason)
+        self.assertIn("4 mm nodule in the right upper lobe.", reason)
+
+    def test_lone_brain_lesion_continues(self):
+        result, extract = self._run({"note-A": [("current", "brain", "unknown", "definite")]})
+        self.assertContinued(result, extract)
+
+    def test_probable_lung_cancer_alone_continues(self):
+        result, extract = self._run({"note-A": [("current", "lung", "malignant", "probable")]})
+        self.assertContinued(result, extract)
+
+    def test_possible_lung_cancer_alone_stops(self):
+        result, extract = self._run({"note-A": [("current", "lung", "malignant", "possible")]})
+        reason = self.assertStopped(result, extract)
+        self.assertIn("malignant, possible", reason)
+
+    def test_possible_note_with_definite_pathology_continues(self):
+        result, extract = self._run(
+            {"note-A": [("current", "lung", "malignant", "possible")],
+             "note-B": [("current", "lung")]},
+            notes=[_note("note-A"), _note("note-B")],
+        )
+        self.assertContinued(result, extract)
+
+    def test_supplied_benign_breast_stops_despite_malignant_mentions(self):
+        result, extract = self._run(
+            {"note-A": [("current", "breast")]},
+            structured_data={400: "C500", 523: "0"},
+            groups=[_group(item_ids=(400, 523, 410))],
+        )
+        reason = self.assertStopped(result, extract)
+        results = result.case.variable_results
+        self.assertEqual(results[400].status, VariableStatus.STRUCTURED_DATA)
+        self.assertEqual(results[400].value, "C500")
+        self.assertEqual(results[523].status, VariableStatus.STRUCTURED_DATA)
+        self.assertEqual(results[523].value, "0")
+        self.assertIsNone(results[400].stopped_by)
+        self.assertEqual(results[410].stopped_by, ExtractionStop.NOT_REPORTABLE)
+        self.assertIn("supplied primary site C500, behavior 0", reason)
+
+    def test_supplied_primary_site_without_mentions_continues(self):
+        result, extract = self._run(
+            {"note-A": []}, structured_data={400: "C341"}, groups=[_group(item_ids=(400, 390))]
+        )
+        extract.assert_called_once()
+        self.assertEqual(result.case.variable_results[400].status, VariableStatus.STRUCTURED_DATA)
+        self.assertEqual(result.case.variable_results[390].status, VariableStatus.EXTRACTED)
+
+    def test_full_config_without_cancer_stops_every_group(self):
+        script = Script(concepts={"cancer": False})
+        agent = build_fake_orchestrator(script)
+        with patch.object(agent._extractor, "run", wraps=agent._extractor.run) as extract:
+            result = agent.run([_note().model_dump()], progress=False)
+        self.assertStopped(result, extract)
+        self.assertEqual(
+            set(result.case.variable_results),
+            {variable.item_id for group in agent._target_variables for variable in group.variables},
+        )
+        self.assertEqual(OrchestratorRunResult.model_validate_json(result.model_dump_json()), result)
+
+
+class ReportabilityCheckpointTwoTests(unittest.TestCase):
+    """Checkpoint 2 stops a case the histology stage shows isn't reportable, before the dependent stage."""
+
+    def _run(self, outcomes, *, structured_data=None, histology_gate=None):
+        groups = [
+            _group("initial", (400,)),
+            _group("histology", (522, 523), stage="histology", gate=histology_gate),
+            _group("dependent", (410, 420), stage="dependent"),
+        ]
+        agent = _agent(
+            groups=groups,
+            outcomes={item_id: Outcome(value=value) for item_id, value in outcomes.items()},
+        )
+        with patch.object(agent._extractor, "run", wraps=agent._extractor.run) as extract:
+            result = agent.run([_note().model_dump()], structured_data, progress=False)
+        extracted = [
+            [variable.item_id for variable in call.args[0].requested_variables.variables]
+            for call in extract.call_args_list
+        ]
+        return result, extracted
+
+    def assertStopped(self, result, extracted, expected=([400], [522, 523])):
+        """Only the dependent stage closes; coded values stay and the case holds the reason once."""
+        self.assertEqual(result.run.status, "completed")
+        self.assertIsNone(result.case.fatal_blocker)
+        self.assertEqual(extracted, list(expected))
+        results = result.case.variable_results
+        for item_id in (410, 420):
+            self.assertEqual(results[item_id].status, VariableStatus.NOT_APPLICABLE)
+            self.assertEqual(results[item_id].stopped_by, ExtractionStop.NOT_REPORTABLE)
+            self.assertIsNone(results[item_id].reason)
+        for item_id in (400, 522, 523):
+            self.assertIsNone(results[item_id].stopped_by)
+        stop = result.case.reportability_stop
+        self.assertEqual(stop.checkpoint, 2)
+        return stop.reason
+
+    def assertContinued(self, result, extracted):
+        self.assertEqual(extracted, [[400], [522, 523], [410, 420]])
+        self.assertIsNone(result.case.reportability_stop)
+
+    def test_benign_breast_stops_citing_the_coded_values(self):
+        result, extracted = self._run({400: "C500", 522: "8010", 523: "0"})
+        reason = self.assertStopped(result, extracted)
+        self.assertEqual(
+            reason,
+            "Not reportable: primary site C500 (item 400, extracted), histology 8010 "
+            "(item 522, extracted), behavior 0 (item 523, extracted). Benign and "
+            "borderline tumors are reportable only at CNS sites (C700-C729, C751-C753).",
+        )
+        results = result.case.variable_results
+        self.assertEqual(
+            {item_id: (results[item_id].status, results[item_id].value) for item_id in (400, 522, 523)},
+            {
+                400: (VariableStatus.EXTRACTED, "C500"),
+                522: (VariableStatus.EXTRACTED, "8010"),
+                523: (VariableStatus.EXTRACTED, "0"),
+            },
+        )
+        self.assertEqual(OrchestratorRunResult.model_validate_json(result.model_dump_json()), result)
+
+    def test_borderline_ovary_stops(self):
+        result, extracted = self._run({400: "C569", 522: "8442", 523: "1"})
+        self.assertIn("behavior 1 (item 523, extracted)", self.assertStopped(result, extracted))
+
+    def test_benign_brain_continues(self):
+        result, extracted = self._run({400: "C710", 522: "9530", 523: "0"})
+        self.assertContinued(result, extracted)
+
+    def test_unknown_behavior_continues(self):
+        result, extracted = self._run({400: "C500", 522: "8000", 523: None})
+        self.assertEqual(result.case.variable_results[523].status, VariableStatus.NOT_FOUND)
+        self.assertContinued(result, extracted)
+
+    def test_in_situ_skin_continues_without_exclusions(self):
+        result, extracted = self._run({400: "C449", 522: "8070", 523: "2"})
+        self.assertContinued(result, extracted)
+
+    def test_waits_for_the_histology_stage_even_when_the_facts_already_decide(self):
+        # Supplied benign behavior and a coded breast site say False after the
+        # initial stage, but histology is still pending, so it runs first.
+        result, extracted = self._run({400: "C500", 522: "8010"}, structured_data={523: "0"})
+        reason = self.assertStopped(result, extracted, expected=([400], [522]))
+        self.assertEqual(result.case.variable_results[522].value, "8010")
+        self.assertIn("behavior 0 (item 523, supplied)", reason)
+
+    def test_histology_stage_closed_at_plan_time_still_stops(self):
+        # The gate closes the histology group in resolve_leftovers, which never
+        # reaches merge_and_update; the next planning pass still checks.
+        result, extracted = self._run(
+            {400: "C500"}, structured_data={523: "0"}, histology_gate=["treatment_present"]
+        )
+        reason = self.assertStopped(result, extracted, expected=([400],))
+        self.assertEqual(result.case.variable_results[522].status, VariableStatus.NOT_APPLICABLE)
+        self.assertIsNotNone(result.case.variable_results[522].reason)
+        self.assertIn("primary site C500 (item 400, extracted)", reason)
+        self.assertIn("behavior 0 (item 523, supplied)", reason)
 
 if __name__ == "__main__":
     unittest.main()

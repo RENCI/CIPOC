@@ -1,16 +1,19 @@
 "use strict";
-/* Tabular view — one row per variable, sortable, filterable, grouped or flat.
+/* Tabular view -- one row per variable, sortable, filterable, grouped or flat.
  * "Derived" means the value came in as structured data rather than from the
  * extractor; that is the recorded status, not an inference. */
+
+const SOURCE = { structured_data: "derived", default_code: "default" };
 
 const COLUMNS = [
   { key: "item_id",    label: "Item",       cls: "num",  get: (v) => v.item_id },
   { key: "name",       label: "Variable",   get: (v) => v.name },
   { key: "group_name", label: "Group",      get: (v) => v.group_name },
-  { key: "source",     label: "Source",     get: (v) => (v.result.status === "structured_data" ? "derived" : "extracted") },
+  { key: "source",     label: "Source",     get: (v) => SOURCE[v.result.status] || "extracted" },
   { key: "status",     label: "Status",     get: (v) => v.result.status },
   { key: "value",      label: "Value",      cls: "code", get: (v) => v.result.value || "" },
-  { key: "confidence", label: "Confidence", get: (v) => (v.result.extraction || {}).presence_confidence || "" },
+  { key: "confidence", label: "Confidence", get: (v) => (v.result.status === "default_code" ? ""
+      : (v.result.extraction || {}).presence_confidence || "") },
   { key: "valid",      label: "Valid",      get: (v) => {
       const e = v.result.extraction;
       return e ? (e.is_valid ? "yes" : "no") : "";
@@ -50,6 +53,7 @@ function filteredVariables() {
     v.group_name.toLowerCase().includes(q) ||
     v.result.status.includes(q) ||
     (v.result.value || "").toLowerCase().includes(q) ||
+    (isUnrequested(v) && "not requested".includes(q)) ||
     (hasTruth() && verdictFor(v).verdict.includes(q)) ||
     (hasTruth() && (verdictFor(v).expected || "").toLowerCase().includes(q)));
 }
@@ -88,8 +92,8 @@ function headerCell(column) {
 
 /* Hollow comes from the result, not from the class, and it is the same rule the
  * control-room bubble applies (indicatorFor in app.js): a wash means this
- * variable holds a value. The two agree by construction for most classes —
- * `.m-missed` and `.m-untested` carry no wash of their own — but not for all of
+ * variable holds a value. The two agree by construction for most classes --
+ * `.m-missed` and `.m-untested` carry no wash of their own -- but not for all of
  * them: a correctly-empty variable is a `match` (truth.js, want and got both
  * empty), and it must not be filled just because the verdict is a good one.
  */
@@ -102,7 +106,7 @@ function bodyRow(entry) {
     if (column.key === "status") {
       return h("td", {},
         h("span", { class: "dot " + statusDot(r) }),
-        statusLabel(r.status));
+        resultLabel(r));
     }
     if (column.key === "verdict") {
       const verdict = verdictFor(entry).verdict;
@@ -112,7 +116,7 @@ function bodyRow(entry) {
     }
     /* Not indicatorFor(entry, "confidence"): that lens falls back to the STATUS
        when a result carries no rating, which is right for a bubble that must say
-       something and wrong for a column headed Confidence — a status-coloured
+       something and wrong for a column headed Confidence -- a status-coloured
        pill under that header would be a reading the column does not claim to
        show. The cell shows the recorded rating or nothing, exactly as its
        `get` does, so sorting and filtering still see the same string. */
@@ -120,6 +124,19 @@ function bodyRow(entry) {
       const level = (r.extraction || {}).presence_confidence;
       if (!CONFIDENCE_LEVELS.includes(level)) return h("td", {});
       return h("td", {}, pill("c-" + level, r, level));
+    }
+    /* An SSF extracted in place of a requested item, and the item it replaced,
+       each point at the other. The name column still sorts on the name alone. */
+    if (column.key === "name" && (isUnrequested(entry) || App.replacedBy.has(entry.item_id))) {
+      return h("td", {}, entry.name,
+        isUnrequested(entry)
+          ? h("span", { class: "chip", style: "margin-left:6px", title: unrequestedNote(entry), text: "not requested" })
+          : null,
+        (App.replacedBy.get(entry.item_id) || []).map((record) => h("span", {
+          class: "chip", style: "margin-left:6px",
+          title: "Extracted in place of this item: " + record.label + " · " + record.name,
+          text: "replaced by " + record.item_id,
+        })));
     }
     const value = column.get(entry);
     const cell = h("td", { class: column.cls || null, text: value === 0 ? "0" : String(value || "") });
@@ -160,7 +177,7 @@ function renderTable() {
       const state = groupState(group);
       body.append(h("tr", { class: "group-sep" },
         h("td", { colspan: String(activeColumns().length) },
-          group.name + " · " + rows.length + " of " + state.total + " · " + state.label)));
+          group.name + " \u00b7 " + rows.length + " of " + state.total + " \u00b7 " + state.label)));
       for (const entry of rows) body.append(bodyRow(entry));
     }
   } else {

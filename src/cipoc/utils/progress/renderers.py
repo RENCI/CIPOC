@@ -71,7 +71,7 @@ def _safe_text(value: Any) -> str:
 
 def _short(value: Any, width: int = 200) -> str:
     text = _safe_text(value)
-    return text if len(text) <= width else text[: width - 1] + "…"
+    return text if len(text) <= width else text[: width - 1] + "\u2026"
 
 
 class Renderer(Protocol):
@@ -189,9 +189,9 @@ class PlainLog:
         stage = STAGE_LABELS[branch.stage] or "queued"
         notes = ""
         if branch.note_count is not None:
-            notes = f" · {branch.note_count} note{'s' if branch.note_count != 1 else ''}"
+            notes = f" \u00b7 {branch.note_count} note{'s' if branch.note_count != 1 else ''}"
         return (
-            f"group {branch.label}: {stage} · {branch.variables} "
+            f"group {branch.label}: {stage} \u00b7 {branch.variables} "
             f"variable{'s' if branch.variables != 1 else ''}{notes}"
         )
 
@@ -200,7 +200,7 @@ class PlainLog:
         prefix = f"{variable.item_id} {variable.name}: "
         if not variable.terminal:
             stage = STAGE_LABELS[variable.stage] or "pending"
-            attempt = f"·{variable.attempt}" if variable.attempt > 1 else ""
+            attempt = f"\u00b7{variable.attempt}" if variable.attempt > 1 else ""
             return prefix + stage + attempt
 
         glyph, word, _ = STATUS_DISPLAY.get(
@@ -239,7 +239,9 @@ class PlainLog:
             f"variables in {elapsed}"
         )
         if snapshot.review_flags:
-            line += f" · {snapshot.review_flags} flagged for review"
+            line += f" \u00b7 {snapshot.review_flags} flagged for review"
+        if snapshot.stop:
+            line += f" \u00b7 {_short(snapshot.stop)}"
         return line
 
     def close(self) -> None:
@@ -370,7 +372,6 @@ class NotebookDisplay:
 
             display_fn = display if display_fn is None else display_fn
             html_factory = HTML if html_factory is None else html_factory
-        assert display_fn is not None and html_factory is not None
         self.width = max(MIN_WIDTH, min(width, MAX_WIDTH))
         self._display = display_fn
         self._html_factory = html_factory

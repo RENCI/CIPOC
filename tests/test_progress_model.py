@@ -1,12 +1,18 @@
 import unittest
 
-from cipoc.tools import GroupNode, load_group_hierarchy, load_variable_groups
+from cipoc.models import CaseFacts, NoteCorpusDescriptors, TargetGroup
+from cipoc.tools import GroupNode, load_group_hierarchy, load_scoping_dictionary, load_variable_groups
 from cipoc.utils.progress.events import ProgressEvent, normalize
+from cipoc.utils.progress.layout import build_rows, render_lines
 from cipoc.utils.progress.model import ProgressModel, Stage
+from cipoc.utils.progress.renderers import PlainLog
 from tests.fake_orchestrator import (
+    SCOPING_DICTIONARY,
     Outcome,
     Script,
+    TISSUE_CODES,
     VARIABLE_GROUPS,
+    build_fake_orchestrator,
     graph_input,
     record_events,
 )
@@ -268,6 +274,63 @@ class ProgressModelTests(unittest.TestCase):
         self.assertEqual(snapshot.variables[6].detail, "Invalid code")
         self.assertEqual(snapshot.variables[6].flag, "!")
 
+    def test_site_verdict_reads_the_planners_tissue_table(self):
+        group = TargetGroup(
+            group_id="ovary_only",
+            variables=[{"item_id": 3836}],
+            applies_to={"gross_primary_sites": ["ovary"]},
+        )
+        values = {
+            "note_corpus_descriptors": NoteCorpusDescriptors(unique_flags=set()),
+            "case_facts": CaseFacts(gross_primary_site="breast"),
+        }
+        # Without the table, a breast case can't rule out an ovary-only group.
+        for tissue_codes, expected in ((TISSUE_CODES, "site:ovary ✗"), (None, "site:ovary ✓")):
+            with self.subTest(table=tissue_codes is not None):
+                model = ProgressModel(
+                    "Orchestrator", 0.0, target_groups=[group], tissue_codes=tissue_codes
+                )
+                model.ingest(ProgressEvent(kind="values", namespace=(), payload=values), 1.0)
+                self.assertEqual(model.snapshot().groups[0].annotation, expected)
+
+    def test_site_verdict_treats_candidate_tissues_as_or(self):
+        group = TargetGroup(
+            group_id="ovary_only",
+            variables=[{"item_id": 3836}],
+            applies_to={"gross_primary_sites": ["ovary"]},
+        )
+        for candidates, expected in ((["breast", "lung"], "site:ovary ✗"), (["breast", "ovary"], "site:ovary ✓")):
+            with self.subTest(candidates=candidates):
+                model = ProgressModel(
+                    "Orchestrator", 0.0, target_groups=[group], tissue_codes=TISSUE_CODES
+                )
+                values = {
+                    "note_corpus_descriptors": NoteCorpusDescriptors(unique_flags=set()),
+                    "case_facts": CaseFacts(candidate_gross_sites=candidates),
+                }
+                model.ingest(ProgressEvent(kind="values", namespace=(), payload=values), 1.0)
+                self.assertEqual(model.snapshot().groups[0].annotation, expected)
+
+    def test_site_verdict_treats_candidate_histology_families_as_or(self):
+        group = TargetGroup(
+            group_id="lymphoma_only",
+            variables=[{"item_id": 3836}],
+            applies_to={"histology_families": ["967"]},
+        )
+        for facts, expected in (
+            ({"candidate_histology_families": ["850", "852"]}, "site:967 ✗"),
+            ({"candidate_histology_families": ["850", "967"]}, "site:967 ✓"),
+            ({"histology": "8500", "candidate_histology_families": ["967"]}, "site:967 ✗"),
+        ):
+            with self.subTest(**facts):
+                model = ProgressModel("Orchestrator", 0.0, target_groups=[group])
+                values = {
+                    "note_corpus_descriptors": NoteCorpusDescriptors(unique_flags=set()),
+                    "case_facts": CaseFacts(**facts),
+                }
+                model.ingest(ProgressEvent(kind="values", namespace=(), payload=values), 1.0)
+                self.assertEqual(model.snapshot().groups[0].annotation, expected)
+
     def test_standalone_extractor_projects_both_output_shapes(self):
         graph_input = {
             "requested_variables": {
@@ -409,6 +472,69 @@ class FakeOrchestratorStreamTests(unittest.TestCase):
         self.assertEqual(snapshot.branches, ())
         self.assertEqual(snapshot.counts.get("pending", 0), 0)
         self.assertTrue(snapshot.finished)
+
+    def test_an_ssf_extracted_for_grade_shows_only_in_its_group(self):
+        # A 2012 breast case extracts CS SSF7 (2861) for both grade items, in
+        # site_specific_codes, which extracts each variable on its own branch.
+        target_groups = load_variable_groups(VARIABLE_GROUPS)
+        model = ProgressModel(
+            "Orchestrator",
+            0.0,
+            target_groups=target_groups,
+            group_hierarchy=load_group_hierarchy(VARIABLE_GROUPS),
+            graph_input=graph_input(),
+        )
+        agent = build_fake_orchestrator(Script(outcomes={
+            390: Outcome(value="20120615"), 400: Outcome(value="C504"),
+            522: Outcome(value="8500"), 523: Outcome(value="3"),
+        }))
+        agent._site_dictionary = load_scoping_dictionary(SCOPING_DICTIONARY)
+        raw_events = list(agent._graph.stream(graph_input(), stream_mode=["values", "tasks"], subgraphs=True))
+        branched = [
+            payload for _, mode, payload in raw_events
+            if mode == "tasks" and payload.get("name") == "variable_branch" and "input" in payload
+            and payload["input"].task.variable.item_id == 2861
+        ]
+        self.assertEqual(len(branched), 1)
+
+        for index, raw_event in enumerate(raw_events, 1):
+            model.ingest(normalize(raw_event, subgraphs=True), index / 10)
+        model.finish()
+
+        snapshot = model.snapshot()
+        expected_variables = sum(len(group.variables) for group in target_groups)
+        self.assertNotIn(2861, snapshot.variables)
+        self.assertEqual(snapshot.total_variables, expected_variables)
+        self.assertEqual(snapshot.terminal_variables, expected_variables)
+        self.assertEqual(snapshot.counts.get("pending", 0), 0)
+        self.assertTrue(snapshot.finished)
+
+    def test_stopped_case_flags_each_variable_and_states_the_reason_once(self):
+        target_groups = load_variable_groups(VARIABLE_GROUPS)
+        model = ProgressModel(
+            "Orchestrator",
+            0.0,
+            target_groups=target_groups,
+            group_hierarchy=load_group_hierarchy(VARIABLE_GROUPS),
+            graph_input=graph_input(),
+        )
+        raw_events = record_events(Script(concepts={"cancer": False}))
+        for index, raw_event in enumerate(raw_events, 1):
+            model.ingest(normalize(raw_event, subgraphs=True), index / 10)
+        model.finish()
+        snapshot = model.snapshot()
+
+        reason = "Not reportable: no note mentions a neoplasm."
+        self.assertEqual(snapshot.stop, reason)
+        self.assertIsNone(snapshot.fatal)
+        self.assertEqual(
+            {(variable.status, variable.detail) for variable in snapshot.variables.values()},
+            {("not_applicable", "not reportable")},
+        )
+        frame = render_lines(build_rows(snapshot, 200, None, now=5.0))
+        self.assertEqual(sum(reason in line for line in frame), 1)
+        self.assertTrue(frame[-1].endswith(reason), frame[-1])
+        self.assertTrue(PlainLog._completion_line(snapshot, 5.0).endswith(" · " + reason))
 
 
 if __name__ == "__main__":

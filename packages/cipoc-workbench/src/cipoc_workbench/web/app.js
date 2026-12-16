@@ -1,5 +1,5 @@
 "use strict";
-/* CIPOC workbench — shell, data indexing, routing and shared helpers.
+/* CIPOC workbench -- shell, data indexing, routing and shared helpers.
  *
  * Input is one JSON file: a canonical OrchestratorRunResult. Nothing here
  * re-implements orchestration logic; every status, reason and value is read
@@ -7,7 +7,7 @@
  * grouping (waves, per-group roll-ups), which is layout, not a decision.
  *
  * All model- and note-produced text reaches the DOM through h(), which sets
- * textContent — never innerHTML — so nothing in the state can inject markup.
+ * textContent -- never innerHTML -- so nothing in the state can inject markup.
  */
 
 const STATE_URL = "case_state.json";
@@ -23,7 +23,7 @@ function h(tag, props, ...children) {
     else if (key === "html") throw new Error("h(): raw HTML is not allowed");
     else if (key.startsWith("on")) node.addEventListener(key.slice(2), value);
     /* Not Object.assign: assigning null to a dataset property stringifies it,
-       so `{annotated: null}` yields data-annotated="null" — present, and matched
+       so `{annotated: null}` yields data-annotated="null" -- present, and matched
        by every [data-annotated] selector. Skip absent keys the same way the
        top-level props above do. */
     else if (key === "dataset") {
@@ -91,8 +91,11 @@ const App = {
   groups: [],               // TargetGroup[], in configured order
   groupById: new Map(),
   results: new Map(),       // item_id (number) -> CaseVariableResult
-  variables: [],            // flattened {item_id, name, group_id, result}
+  variables: [],            // flattened {item_id, name, group_id, result, requested, ssf?}
   groupOfItem: new Map(),
+  ssfEquivalents: new Map(), // SSF item_id -> case.ssf_equivalents record
+  replacedBy: new Map(),     // requested item_id -> the SSF records standing in for it
+  unrequestedKeys: new Map(), // unrequested item_id -> its telemetry key
   exchanges: {},
   noteSelections: {},       // note_selection, keyed group:<id>
   attempts: {},
@@ -101,6 +104,7 @@ const App = {
 const STATUS = {
   extracted:       { label: "Extracted" },
   structured_data: { label: "Structured" },
+  default_code:    { label: "Default code" },
   not_found:       { label: "Not found" },
   not_applicable:  { label: "Not applicable" },
   blocked:         { label: "Blocked" },
@@ -108,6 +112,32 @@ const STATUS = {
   pending:         { label: "Pending" },
 };
 const statusLabel = (s) => (STATUS[s] || { label: s }).label;
+
+/* A case-level determination, such as a reportability checkpoint, closes the
+ * variables still pending as not applicable and flags them `stopped_by`. The
+ * evidence is recorded once, on the case (`reportability_stop`), so a stopped
+ * variable shows the flag in place of its status and has no reason of its own. */
+const STOP = {
+  not_reportable: { label: "Not reportable" },
+};
+const stopLabel = (s) => (STOP[s] || { label: String(s).replace(/_/g, " ") }).label;
+const resultLabel = (result) => (result.stopped_by ? stopLabel(result.stopped_by) : statusLabel(result.status));
+const resultReason = (result) => result.reason || (result.stopped_by ? stopLabel(result.stopped_by) : null);
+
+/* A `default_code` value wasn't read from the notes: the case is finalized with
+ * the item's no-value code (absent) or unknown code, for the reason its basis
+ * names. Its extraction, when there is one, is the null it replaced. */
+const DEFAULT_KIND = { absent: "no-value code", unknown: "unknown code" };
+const DEFAULT_BASIS = {
+  not_mentioned: "the notes don't mention it",
+  unsettled: "the notes discuss it without settling a code",
+  gate_unmet: "its group's corpus gate wasn't met",
+};
+const defaultSummary = (result) => result.status !== "default_code" ? null
+  : (DEFAULT_KIND[result.default_kind] || result.default_kind) + ", because "
+    + (DEFAULT_BASIS[result.default_basis] || result.default_basis);
+const isGateClosed = (result) => result.status === "not_applicable"
+  || (result.status === "default_code" && result.default_basis === "gate_unmet");
 
 const CONFIDENCE_LEVELS = ["max", "high", "medium", "low"];
 
@@ -118,7 +148,7 @@ const hasValue = (result) => result.value != null && result.value !== "";
  * A bubble's dot and outline answer whichever question the result actually
  * raises: for a coded value, how far to trust it (confidence); for an empty
  * one, why it is empty (status), drawn hollow so the two never read alike.
- * That is one reading, not two — `extracted` and `not found` are not rival
+ * That is one reading, not two -- `extracted` and `not found` are not rival
  * answers to the same question, and no variable is ever eligible for both
  * halves. Splitting them across two tabs made the reader toggle to learn
  * something the single dot had already told them.
@@ -130,10 +160,10 @@ const hasValue = (result) => result.value != null && result.value !== "";
  * Each entry answers three questions and nothing else: which classes exist and
  * in what order (`classes`), what a class is called (`labelFor`), and which
  * class a variable falls in (`reading`). `classFor` maps a class to its CSS
- * class — per class, not per lens, because this lens draws from two ramps.
+ * class -- per class, not per lens, because this lens draws from two ramps.
  *
  * `classes` is a thunk because the accuracy lens reads VERDICTS out of
- * truth.js, which is a later <script> — the binding does not exist yet when
+ * truth.js, which is a later <script> -- the binding does not exist yet when
  * this object is built, only by the time anything renders.
  */
 const LENSES = {
@@ -148,11 +178,13 @@ const LENSES = {
        in one row, and STATUS.label is title-cased for the table's own column. */
     labelFor: (cls) => (CONFIDENCE_LEVELS.includes(cls) ? cls : statusLabel(cls).toLowerCase()),
     /* `structured_data` carries a value but never an extraction, so it has no
-       rating to show and falls through to its status colour — filled, because
-       it does hold a value. */
+       rating to show and falls through to its status colour -- filled, because
+       it does hold a value. A `default_code` does the same: its extraction's
+       confidence belongs to the null it replaced, not to the code. */
     reading: (entry) => {
       const level = (entry.result.extraction || {}).presence_confidence;
-      return hasValue(entry.result) && CONFIDENCE_LEVELS.includes(level)
+      return hasValue(entry.result) && entry.result.status !== "default_code"
+        && CONFIDENCE_LEVELS.includes(level)
         ? level : entry.result.status;
     },
     /* What a screen reader says for a bubble. Separate from labelFor because
@@ -169,8 +201,8 @@ const LENSES = {
     aria: (cls) => "verdict " + VERDICT_LABEL[cls],
     available: () => hasTruth(),
     /* The one lens whose indicator is a glyph rather than a dot, and it has to
-       be. Its two most consequential classes are `match` and `mismatch` —
-       correct and wrong — which are green and red, ΔE 2.2 under deuteranopia:
+       be. Its two most consequential classes are `match` and `mismatch` --
+       correct and wrong -- which are green and red, dE 2.2 under deuteranopia:
        indistinguishable. Both carry a value, so the hollow rule cannot separate
        them either. Shape is the channel that survives, and these verdicts
        already had a designed glyph vocabulary. It rides in the indicator column
@@ -186,7 +218,7 @@ const activeLens = () => LENSES[App.lens] || LENSES[DEFAULT_LENS];
 
 /* {key, cls, hollow} for one App.variables entry under a lens.
  *
- * `hollow` means exactly one thing under both lenses — this variable holds no
+ * `hollow` means exactly one thing under both lenses -- this variable holds no
  * value. It is what tells the confidence half of a reading from the status
  * half at a glance, and it is the secondary encoding the ramps need where
  * colour alone fails under CVD: `missed` vs `mismatch`, `not_found` vs
@@ -204,13 +236,13 @@ function indicatorFor(entry, lensId) {
 
 /* The status dot for the table and the detail pane. Those two show every axis
    at once in labelled columns, so their dot is fixed on status and does NOT
-   follow the lens — the lens is the control room's way of choosing what to
+   follow the lens -- the lens is the control room's way of choosing what to
    show, and a table has no such shortage of room. */
 const statusDot = (result) =>
   "s-" + result.status + (hasValue(result) ? "" : " hollow");
 
 /* Counts per class for the active lens, in the lens's own order, dropping the
-   classes this run never produced — the legend then shows what actually
+   classes this run never produced -- the legend then shows what actually
    happened rather than the vocabulary in the abstract. */
 function lensTally(lensId) {
   const lens = LENSES[lensId] || LENSES[DEFAULT_LENS];
@@ -249,9 +281,9 @@ function normalizeRunResult(result) {
   if (!result || typeof result !== "object" || Array.isArray(result)) {
     throw new Error("Expected an OrchestratorRunResult JSON object.");
   }
-  if (!["1.0", "1.1", "1.2"].includes(result.schema_version)) {
+  if (!["1.0", "1.1", "1.2", "1.3", "1.4"].includes(result.schema_version)) {
     const version = result.schema_version == null ? "missing" : String(result.schema_version);
-    throw new Error("Unsupported schema_version " + version + "; expected 1.0, 1.1 or 1.2.");
+    throw new Error("Unsupported schema_version " + version + "; expected 1.0, 1.1, 1.2, 1.3 or 1.4.");
   }
 
   for (const domain of ["run", "case", "inputs", "corpus", "observability"]) {
@@ -292,7 +324,8 @@ function normalizeRunResult(result) {
     }
   };
   const evidence = (value, name) => {
-    texts(value, ["value", "explanation", "presence_confidence", "confidence", "affected_tissue", "status"], name);
+    texts(value, ["value", "explanation", "presence_confidence", "confidence", "affected_tissue", "status",
+      "behavior", "diagnostic_certainty"], name);
     if (value.most_important_note != null) identifier(value.most_important_note, name + ".most_important_note");
     for (const key of ["spans", "evidence"]) if (value[key] != null) {
       for (const span of list(value[key], name + "." + key)) {
@@ -318,9 +351,35 @@ function normalizeRunResult(result) {
   }
   for (const value of records(result.case.variable_results, "case.variable_results")) {
     text(value.status, "variable result.status");
-    texts(value, ["value", "reason"], "variable result");
+    texts(value, ["value", "reason", "stopped_by"], "variable result");
     idArrays(value, ["blocking_item_ids"], "variable result");
-    if (value.extraction != null) evidence(object(value.extraction, "extraction"), "extraction");
+    if (value.extraction != null) {
+      const extraction = object(value.extraction, "extraction");
+      evidence(extraction, "extraction");
+      /* Histology (522) from the two-step extraction, in 1.3 artifacts. */
+      if (extraction.histology != null) {
+        const choice = object(extraction.histology, "extraction.histology");
+        optionalArrays(choice, ["families", "blocks"], "extraction.histology");
+        texts(choice, ["reasoning"], "extraction.histology");
+      }
+    }
+  }
+  /* CS Site-Specific Factors extracted in place of requested items, in 1.3
+     artifacts. Each keys its own result, which no group requested. */
+  if (result.case.ssf_equivalents != null) {
+    for (const [key, record] of Object.entries(object(result.case.ssf_equivalents, "case.ssf_equivalents"))) {
+      object(record, "ssf_equivalents entry");
+      if (!Number.isSafeInteger(record.item_id) || String(record.item_id) !== key) {
+        throw new Error("An SSF equivalent needs an integer item_id matching its key.");
+      }
+      text(record.label, "ssf_equivalents.label");
+      text(record.name, "ssf_equivalents.name");
+      for (const itemId of array(record.replaces, "ssf_equivalents.replaces")) {
+        if (!Number.isSafeInteger(itemId)) throw new Error("ssf_equivalents.replaces must list integer item IDs.");
+      }
+      optionalArrays(record, ["schemas"], "ssf_equivalents");
+      texts(record, ["group_id"], "ssf_equivalents");
+    }
   }
   for (const note of records(result.corpus.note_corpus, "corpus.note_corpus")) {
     identifier(note.note_id, "note.note_id");
@@ -337,9 +396,17 @@ function normalizeRunResult(result) {
     const descriptors = object(result.corpus.note_corpus_descriptors, "note_corpus_descriptors");
     if (descriptors.concepts != null) records(descriptors.concepts, "descriptor concepts");
   }
-  if (result.case.case_facts != null) texts(object(result.case.case_facts, "case_facts"),
-    ["primary_site", "gross_primary_site", "histology", "behavior", "sex", "date_of_diagnosis"], "case_facts");
+  if (result.case.case_facts != null) {
+    const facts = object(result.case.case_facts, "case_facts");
+    texts(facts, ["primary_site", "gross_primary_site", "histology", "behavior", "sex", "date_of_diagnosis"], "case_facts");
+    optionalArrays(facts, ["candidate_gross_sites", "candidate_histology_families"], "case_facts");
+  }
   texts(result.case, ["fatal_blocker"], "case");
+  if (result.case.reportability_stop != null) {
+    const stop = object(result.case.reportability_stop, "reportability_stop");
+    if (!Number.isSafeInteger(stop.checkpoint)) throw new Error("reportability_stop.checkpoint must be an integer.");
+    text(stop.reason, "reportability_stop.reason");
+  }
   if (result.case.report != null) {
     const report = object(result.case.report, "report");
     if (report.flags != null) for (const flag of list(report.flags, "report.flags")) texts(flag, ["flag_type", "detail"], "report flag");
@@ -412,6 +479,7 @@ function buildRunState(raw) {
         group_id: group.group_id,
         group_name: group.name,
         result: next.results.get(variable.item_id) || { item_id: variable.item_id, status: "pending" },
+        requested: true,
       });
     }
   }
@@ -419,7 +487,93 @@ function buildRunState(raw) {
   next.exchanges = next.observability.llm_exchanges || {};
   next.noteSelections = next.case.note_selection || {};
   next.attempts = next.observability.variable_attempts || {};
+  indexUnrequested(next);
   return next;
+}
+
+/* The id and name of the group holding results no requested group lists. */
+const OTHER_RESULTS_ID = "not-requested";
+const OTHER_RESULTS_NAME = "Other results";
+
+/* Results for items no group requested. A CS Site-Specific Factor extracted in
+ * place of a requested item (case.ssf_equivalents, 1.3) joins the group it was
+ * extracted with, under the SSF's label and the schemas' name for it. Anything
+ * else, with no record or a record naming no known group, goes in one "Other
+ * results" group appended after the configured ones, so nothing in
+ * variable_results is left unshown. `App.groups` gains that group only when it
+ * has members, and `inputs` is never modified: an artifact with only requested
+ * results indexes exactly as before. */
+function indexUnrequested(next) {
+  next.ssfEquivalents = new Map(
+    Object.values(next.case.ssf_equivalents || {}).map((record) => [record.item_id, record]));
+  next.replacedBy = new Map();
+  for (const record of next.ssfEquivalents.values()) {
+    for (const itemId of record.replaces) {
+      next.replacedBy.set(itemId, [...(next.replacedBy.get(itemId) || []), record]);
+    }
+  }
+  next.unrequestedKeys = new Map();
+
+  const requested = new Set(next.groupOfItem.keys());
+  const unrequested = [...new Set([...next.results.keys(), ...next.ssfEquivalents.keys()])]
+    .filter((itemId) => !requested.has(itemId))
+    .sort((a, b) => a - b);
+  if (!unrequested.length) return;
+
+  let otherId = OTHER_RESULTS_ID;
+  while (next.groupById.has(otherId)) otherId += "_";
+  const other = [];
+  for (const itemId of unrequested) {
+    const ssf = next.ssfEquivalents.get(itemId) || null;
+    const group = ssf && ssf.group_id != null ? next.groupById.get(ssf.group_id) : null;
+    const entry = {
+      item_id: itemId,
+      name: ssf ? ssf.label + " · " + ssf.name : "Item " + itemId,
+      group_id: group ? group.group_id : otherId,
+      group_name: group ? group.name : OTHER_RESULTS_NAME,
+      result: next.results.get(itemId) || { item_id: itemId, status: "pending" },
+      requested: false,
+      ssf,
+    };
+    next.groupOfItem.set(itemId, entry.group_id);
+    next.variables.push(entry);
+    if (!group) other.push(entry);
+  }
+  if (other.length) {
+    const group = {
+      group_id: otherId, name: OTHER_RESULTS_NAME, synthetic: true,
+      variables: other.map((entry) => ({ item_id: entry.item_id, name: entry.name })),
+    };
+    next.groups = [...next.groups, group];
+    next.groupById.set(otherId, group);
+  }
+
+  /* Telemetry keys a variable by the group it was extracted with. That's the
+     SSF record's group, but a result outside any known group can only be found
+     by its item ID. */
+  const recorded = [...Object.keys(next.attempts), ...Object.keys(next.exchanges)];
+  for (const itemId of unrequested) {
+    const suffix = "/variable:" + itemId;
+    const expected = "group:" + next.groupOfItem.get(itemId) + suffix;
+    const key = recorded.includes(expected) ? expected : recorded.find((k) => k.endsWith(suffix));
+    if (key) next.unrequestedKeys.set(itemId, key);
+  }
+}
+
+const isUnrequested = (entry) => entry.requested === false;
+const groupEntries = (groupId) => App.variables.filter((v) => v.group_id === groupId);
+
+/* "3836 FIGO Stage": a requested item by its configured name. */
+function requestedLabel(itemId) {
+  const entry = App.variables.find((v) => v.item_id === itemId && !isUnrequested(v));
+  return entry ? itemId + " " + entry.name : String(itemId);
+}
+
+/* How an unrequested result came to be in the run, in one line. */
+function unrequestedNote(entry) {
+  if (!entry.ssf) return "Not requested; no record says why this result is in the run.";
+  return "Not requested; extracted in place of " +
+    entry.ssf.replaces.map(requestedLabel).join(" and ") + ".";
 }
 
 function indexState(raw) { Object.assign(App, buildRunState(raw)); }
@@ -428,7 +582,8 @@ function indexState(raw) { Object.assign(App, buildRunState(raw)); }
 const exchangesFor = (key) => App.exchanges[key] || [];
 const noteExchanges = (noteId) => exchangesFor("note:" + noteId);
 const groupExchanges = (groupId) => exchangesFor("group:" + groupId);
-const variableKey = (itemId) => "group:" + App.groupOfItem.get(itemId) + "/variable:" + itemId;
+const variableKey = (itemId) => (App.unrequestedKeys && App.unrequestedKeys.get(itemId)) ||
+  "group:" + App.groupOfItem.get(itemId) + "/variable:" + itemId;
 const variableExchanges = (itemId) => exchangesFor(variableKey(itemId));
 const variableAttempts = (itemId) => App.attempts[variableKey(itemId)] || [];
 const noteSelection = (groupId) => App.noteSelections["group:" + groupId] || null;
@@ -520,20 +675,22 @@ function variablesCitingNote(noteId) {
  * the exclusion reason is read off the variables the orchestrator stamped.
  */
 function groupState(group) {
-  const items = (group.variables || []).map(
-    (v) => App.results.get(v.item_id) || { status: "pending" }
-  );
+  /* Every result shown in the group, so an SSF extracted in place of the
+     group's only requested item keeps the group from reading as excluded. */
+  const items = groupEntries(group.group_id).map((v) => v.result);
   const counts = {};
   for (const r of items) counts[r.status] = (counts[r.status] || 0) + 1;
 
   const total = items.length;
-  const na = counts.not_applicable || 0;
+  /* A group its corpus gate closed still reads as excluded when its items took
+     their no-value codes: the gate decided them, not the notes. */
+  const closed = items.filter(isGateClosed).length;
   const unresolved = (counts.error || 0) + (counts.blocked || 0);
   const coded = (counts.extracted || 0) + (counts.structured_data || 0);
 
   let kind = "ran";
   let label = "complete";
-  if (total > 0 && na === total) {
+  if (total > 0 && closed === total) {
     kind = "excluded";
     label = "excluded";
   } else if (counts.pending) {
@@ -547,32 +704,49 @@ function groupState(group) {
 
   let reason = null;
   if (kind === "excluded") {
-    const first = items.find((r) => r.reason);
-    reason = first ? first.reason : null;
+    const first = items.find((r) => resultReason(r));
+    reason = first ? resultReason(first) : null;
   }
 
   return { counts, total, coded, unresolved, kind, label, reason, items };
 }
 
-/* Waves: `initial` runs first; `dependent` groups follow. `depends_on` is
- * honoured when the state carries it, so a config that adds it renders a third
- * wave without a code change here. */
+/* Waves follow the runtime's stage order, one per stage, labelled with the
+ * stage name. A group with no stage counts as `initial`. The artifact doesn't
+ * record the config's stage list, so stages not named here come last, in
+ * code-point order. `depends_on` is honoured when the state carries it:
+ * dependent groups that list it get their own wave after the other dependents. */
+const STAGE_ORDER = ["initial", "histology", "discriminator", "dependent"];
+
 function waves() {
-  const buckets = new Map();
+  const stages = new Map();
+  const unstaged = [];
   for (const group of App.groups) {
-    const dependent = group.stage === "dependent";
-    const gated = dependent && (group.depends_on || []).length > 0;
-    const index = !dependent ? 0 : gated ? 2 : 1;
-    if (!buckets.has(index)) buckets.set(index, []);
-    buckets.get(index).push(group);
+    /* The "Other results" group isn't a configured stage, so it follows every wave. */
+    if (group.synthetic) { unstaged.push(group); continue; }
+    const stage = group.stage || "initial";
+    const gated = stage === "dependent" && (group.depends_on || []).length > 0;
+    if (!stages.has(stage)) stages.set(stage, { groups: [], gated: [] });
+    stages.get(stage)[gated ? "gated" : "groups"].push(group);
   }
-  const labels = ["initial", "dependent", "dependent · after prerequisites"];
-  return [...buckets.entries()]
-    .sort((a, b) => a[0] - b[0])
-    .map(([index, groups], position) => ({
-      title: "wave " + (position + 1) + " · " + labels[index],
-      groups,
-    }));
+  const rank = (stage) => {
+    const index = STAGE_ORDER.indexOf(stage);
+    return index < 0 ? STAGE_ORDER.length : index;
+  };
+  const ordered = [...stages.keys()]
+    .sort((a, b) => rank(a) - rank(b) || (a < b ? -1 : a > b ? 1 : 0));
+  const list = [];
+  for (const stage of ordered) {
+    const { groups, gated } = stages.get(stage);
+    if (groups.length) list.push({ label: stage, groups });
+    if (gated.length) list.push({ label: stage + " · after prerequisites", groups: gated });
+  }
+  const numbered = list.map((wave, position) => ({
+    title: "wave " + (position + 1) + " · " + wave.label,
+    groups: wave.groups,
+  }));
+  if (unstaged.length) numbered.push({ title: "not requested", groups: unstaged });
+  return numbered;
 }
 
 /* ---------------------------------------------------------------- tooltip */
@@ -699,7 +873,7 @@ function setMode(mode) {
 }
 
 /* The lens is remembered the way the theme is. A stored `accuracy` is only
-   honoured when a reference file is actually loaded — restoring it without one
+   honoured when a reference file is actually loaded -- restoring it without one
    would select a tab that is not on screen and paint every bubble `untested`;
    it falls back to DEFAULT_LENS instead. */
 /* Bumped when the default changed: the old key had been written on every load
@@ -709,7 +883,7 @@ function setMode(mode) {
 const LENS_KEY = "cipoc-lens-v2";
 const storedLens = () => { try { return localStorage.getItem(LENS_KEY); } catch (err) { return null; } };
 
-/* `remember` is false for the restore at startup — only a choice gets stored,
+/* `remember` is false for the restore at startup -- only a choice gets stored,
    so the remembered lens stays a preference rather than a snapshot of whatever
    the default happened to be. */
 function setLens(lens, remember = true) {
@@ -734,12 +908,12 @@ function syncLensTabs() {
   /* Tells styles.css whether to reserve the bubble's leading glyph column.
      Keyed on lens AVAILABILITY, not on App.lens: with a reference loaded the
      column is reserved under both lenses, so toggling between them still shifts
-     no label sideways — the invariant the fixed track was there to protect.
+     no label sideways -- the invariant the fixed track was there to protect.
      With no reference the accuracy lens cannot be chosen at all, and the column
      would be 20px of dead indent on every row.
 
      `delete` rather than assigning null, which would write the string "null"
-     and leave the attribute present — and [data-marks] matches on presence. */
+     and leave the attribute present -- and [data-marks] matches on presence. */
   if (lensChoices().some((id) => LENSES[id].mark)) {
     document.documentElement.dataset.marks = "1";
   } else {
@@ -788,11 +962,19 @@ function renderChrome() {
     h("span", { class: flags ? "chip warn" : "chip" },
       flags ? flags + " review flag" + (flags === 1 ? "" : "s") : "no review flags")
   );
+  /* The variable count includes results no group requested, such as an SSF
+     extracted in place of a requested item; this says how many. */
+  const unrequested = App.variables.filter(isUnrequested).length;
+  if (unrequested) {
+    $("#case-summary").append(h("span", { class: "chip",
+      title: "Results for items no group requested, such as CS Site-Specific Factors extracted in place of requested items",
+      text: unrequested + " not requested" }));
+  }
   if (App.run.run_id) {
     $("#run-source").textContent = App.runSource + " | " + App.run.run_id;
     $("#run-source").title = $("#run-source").textContent;
     const duration = Number.isFinite(App.run.duration_seconds)
-      ? " · " + App.run.duration_seconds.toFixed(1) + "s" : "";
+      ? " \u00b7 " + App.run.duration_seconds.toFixed(1) + "s" : "";
     $("#case-summary").append(h("span", {
       title: [App.run.started_at, App.run.finished_at].filter(Boolean).join(" to "),
       text: "run " + String(App.run.run_id).slice(0, 8) + duration,
@@ -820,7 +1002,9 @@ function renderChrome() {
   }
 
   const facts = App.case.case_facts || {};
-  const order = ["primary_site", "gross_primary_site", "histology", "behavior", "sex", "date_of_diagnosis"];
+  const order = ["primary_site", "gross_primary_site", "candidate_gross_sites", "histology",
+    "candidate_histology_families", "behavior", "sex", "date_of_diagnosis"];
+  const candidateKeys = ["candidate_gross_sites", "candidate_histology_families"];
   const rail = clear($("#facts"));
   rail.append(h("span", { class: "faint", style: "font-size:11px;text-transform:uppercase;letter-spacing:.08em" },
     "Case facts"));
@@ -834,7 +1018,10 @@ function renderChrome() {
     onclick: () => { clearSelection(); setView("run"); },
   }));
   for (const key of order) {
-    const value = facts[key];
+    let value = facts[key];
+    /* Candidate tissues and histology families are OR, and only artifacts that set them show the row. */
+    if (Array.isArray(value)) value = value.join(" or ");
+    if (candidateKeys.includes(key) && !value) continue;
     rail.append(h("span", { class: "fact" + (value ? "" : " unset") },
       h("span", { class: "k", text: key.replace(/_/g, " ") }),
       h("span", { class: "v", text: value == null || value === "" ? "unknown" : String(value) })
@@ -842,6 +1029,16 @@ function renderChrome() {
   }
   if (App.case.fatal_blocker) {
     rail.append(h("span", { class: "chip bad", text: "fatal: " + App.case.fatal_blocker }));
+  }
+  /* A normal outcome, so a plain chip rather than the red fatal one. The
+     reason can quote every mention's evidence, so it goes in the tooltip. */
+  if (App.case.reportability_stop) {
+    const stop = App.case.reportability_stop;
+    rail.append(h("span", {
+      class: "chip",
+      title: stop.reason,
+      text: "not reportable (checkpoint " + stop.checkpoint + ")",
+    }));
   }
   if (!hasCapture()) {
     rail.append(h("span", {
@@ -997,7 +1194,7 @@ async function activateRun(raw, source, generation, startup = false) {
   runLoadStatus(startup ? "Startup run loaded. Use Load Run to choose another artifact."
     : "Loaded locally. Artifact contents are not uploaded.");
   void loadFeedback(App.activation);
-  if (startup) void loadTruth(App.activation);
+  void loadTruth(App.activation, startup ? null : source);
   return true;
 }
 

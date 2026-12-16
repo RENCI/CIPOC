@@ -1,15 +1,15 @@
 """The dashboard's state: fold ``ProgressEvent``s into an immutable ``Snapshot``.
 
-Pure bookkeeping — no terminal awareness, no I/O, no clock reading beyond
+Pure bookkeeping -- no terminal awareness, no I/O, no clock reading beyond
 recording monotonic start times. ``ingest`` is deliberately cheap because a
 fan-out-heavy orchestrator run duplexes hundreds of nested-graph events into one
 stream; painting is somebody else's job, and reads the snapshot instead.
 
 Two sources feed the same variable table, and they are not equally trusted:
 
-* Root ``values`` carries the durable ``CaseVariableResult`` per item — the only
+* Root ``values`` carries the durable ``CaseVariableResult`` per item -- the only
   authority on terminal status, coded value, confidence, and validity.
-* Task events carry the *transient* pipeline position (retrieve → extract →
+* Task events carry the *transient* pipeline position (retrieve -> extract ->
   validate, plus the repair-attempt counter), which no state channel records.
 
 So a variable's status always comes from ``values`` and its stage from tasks,
@@ -20,7 +20,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field as dc_field, replace
 from enum import IntEnum
-from typing import Any, Iterable, Literal, Mapping
+from typing import Any, Collection, Iterable, Literal, Mapping
 
 from cipoc.models import VariableStatus
 from cipoc.models.case import TERMINAL_VARIABLE_STATUSES
@@ -37,6 +37,8 @@ DEFAULT_NODE_KINDS: dict[str, TaskKind] = {
     "initialize": "deterministic",
     "load_notes": "deterministic",
     "extract_group_values": "llm",
+    "choose_histology_families": "llm",
+    "choose_histology_code": "llm",
     "variable_branch": "container",
     "extract_individual_value": "llm",
     "validate_extraction": "deterministic",
@@ -166,6 +168,8 @@ class Snapshot:
     notes_done: int = 0
     counts: Mapping[str, int] = dc_field(default_factory=dict)
     fatal: str | None = None
+    # A reportability checkpoint's reason: the case ended normally, early.
+    stop: str | None = None
     finished: bool = False
     show_note_counts: bool = False
     review_flags: int = 0
@@ -242,8 +246,9 @@ def _annotation(group: Any) -> str:
         return "gate:" + "+".join(
             GATE_LABELS.get(enum_value(gate), str(enum_value(gate))) for gate in gates
         )
-    if field(group, "stage") == "initial":
-        return "initial"
+    stage = field(group, "stage")
+    if stage and stage != "dependent":
+        return str(stage)
     return ""
 
 
@@ -257,6 +262,7 @@ class ProgressModel:
         *,
         target_groups: Iterable[Any] | None = None,
         group_hierarchy: Iterable[GroupNode] | None = None,
+        tissue_codes: Mapping[str, Collection[str]] | None = None,
         graph_input: Any = None,
         node_kinds: Mapping[str, TaskKind] | None = None,
         show_note_counts: bool = False,
@@ -266,6 +272,7 @@ class ProgressModel:
         self.started_at = started_at
         self.show_note_counts = show_note_counts
         self._node_kinds = {**DEFAULT_NODE_KINDS, **(node_kinds or {})}
+        self._tissue_codes = tissue_codes
 
         self._configs: dict[str, Any] = {
             str(field(group, "group_id") or index): group
@@ -305,6 +312,7 @@ class ProgressModel:
         self._notes_total = len(note_corpus or {})
         self._notes_done = 0
         self._fatal: str | None = None
+        self._stop: str | None = None
         self._finished = False
         self._review_flags = 0
         self._report_seen = False
@@ -445,6 +453,8 @@ class ProgressModel:
             "retrieve_notes": Stage.RETRIEVE,
             "extract": Stage.EXTRACT,
             "extract_group_values": Stage.EXTRACT,
+            "choose_histology_families": Stage.EXTRACT,
+            "choose_histology_code": Stage.EXTRACT,
             "variable_branch": Stage.EXTRACT,
             "extract_individual_value": Stage.EXTRACT,
             "repair_invalid_extraction": Stage.EXTRACT,
@@ -456,7 +466,10 @@ class ProgressModel:
         attempt = int(field(field(event.payload, "task"), "extraction_attempts", 0) or 0)
         if item_id is not None:
             self._advance_variable(item_id, stage, attempt)
-            group_id = group_id or self._variables[item_id].group_id
+            # An SSF extracted in place of a requested item isn't a configured
+            # variable, so only its group's progress shows it.
+            if group_id is None and item_id in self._variables:
+                group_id = self._variables[item_id].group_id
         elif group_id is not None:
             for member in self._groups[group_id].item_ids:
                 self._advance_variable(member, stage, attempt)
@@ -504,6 +517,7 @@ class ProgressModel:
             self._notes_total = max(self._notes_total, len(note_corpus))
 
         self._fatal = field(values, "fatal_blocker") or self._fatal
+        self._stop = field(field(values, "reportability_stop"), "reason") or self._stop
         report = field(values, "report")
         if report is not None:
             self._report_seen = True
@@ -542,7 +556,7 @@ class ProgressModel:
 
         The predicates are the same pure functions ``plan_extraction`` uses, so
         the dashboard never guesses: once corpus characterization has produced
-        descriptors, a group's ✓/✗ is exactly the planner's own answer.
+        descriptors, a group's \u2713/\u2717 is exactly the planner's own answer.
         """
         descriptors = field(values, "note_corpus_descriptors")
         if descriptors is None:
@@ -554,13 +568,15 @@ class ProgressModel:
                 continue
             base = group.annotation.split(" ")[0]
             if base.startswith("site:"):
-                passes = site_applies(field(config, "applies_to"), facts)
+                passes = site_applies(
+                    field(config, "applies_to"), facts, tissue_codes=self._tissue_codes
+                )
             elif base.startswith("gate:"):
                 passes = corpus_gate_passes(field(config, "gate"), descriptors)
             else:
                 continue
             self._groups[group_id] = replace(
-                group, annotation=f"{base} {'✓' if passes else '✗'}"
+                group, annotation=f"{base} {'\u2713' if passes else '\u2717'}"
             )
 
     # --- Mutation helpers -------------------------------------------------
@@ -662,6 +678,7 @@ class ProgressModel:
             notes_done=self._notes_done,
             counts=counts,
             fatal=self._fatal,
+            stop=self._stop,
             finished=self._finished,
             show_note_counts=self.show_note_counts,
             review_flags=review_flags,
@@ -682,15 +699,20 @@ def _apply_result(variable: VariableSnapshot, result: Any) -> VariableSnapshot:
 
     if status == VariableStatus.BLOCKED.value:
         blockers = field(result, "blocking_item_ids", []) or []
-        detail = "←" + ",".join(str(item) for item in blockers[:3]) if blockers else field(result, "reason")
+        detail = "\u2190" + ",".join(str(item) for item in blockers[:3]) if blockers else field(result, "reason")
     elif status in {VariableStatus.ERROR.value, VariableStatus.NOT_APPLICABLE.value}:
-        detail = field(result, "reason")
+        # A case-level stop flags the variable instead of repeating its evidence.
+        stopped_by = enum_value(field(result, "stopped_by"))
+        detail = field(result, "reason") or (str(stopped_by).replace("_", " ") if stopped_by else None)
     else:
         detail = None
 
     flag = None
     if extraction is not None and not is_valid:
         flag = "!"
+    elif status == VariableStatus.DEFAULT_CODE.value:
+        # The extraction behind a default is a null, so its confidence isn't the code's.
+        confidence = None
     elif value is not None and confidence == "low":
         flag = "?"
 

@@ -8,7 +8,7 @@ import shutil
 import sys
 import threading
 import time
-from typing import Any, Callable, Iterable, Mapping, TextIO
+from typing import Any, Callable, Collection, Iterable, Mapping, TextIO
 
 from langgraph._internal._config import ensure_config
 from langgraph.graph.state import CompiledStateGraph
@@ -167,7 +167,7 @@ class _RepaintLoop:
     def _run(self) -> None:
         try:
             if self._pending is not None:
-                self._run_plain_log()
+                self._run_plain_log(self._pending)
                 return
             interval = max(self.renderer.min_interval, _PLAIN_POLL_INTERVAL)
             while not self._stop.is_set():
@@ -212,11 +212,10 @@ class _RepaintLoop:
                 interrupt = _finalize_renderer(self.renderer, self.snapshot, self.tick)
             self.cleanup_interrupt = self.cleanup_interrupt or interrupt
 
-    def _run_plain_log(self) -> None:
-        assert self._pending is not None
-        while not self._stop.is_set() or not self._pending.empty():
+    def _run_plain_log(self, pending: queue.Queue[Snapshot]) -> None:
+        while not self._stop.is_set() or not pending.empty():
             try:
-                snapshot = self._pending.get(timeout=_PLAIN_POLL_INTERVAL)
+                snapshot = pending.get(timeout=_PLAIN_POLL_INTERVAL)
                 self.renderer.paint(snapshot, now=time.monotonic(), tick=self.tick)
             except queue.Empty:
                 continue
@@ -411,6 +410,7 @@ def run_graph_stream(
     show_branches: bool = False,
     target_groups: Any = None,
     group_hierarchy: Iterable[GroupNode] | None = None,
+    tissue_codes: Mapping[str, Collection[str]] | None = None,
     show_note_counts: bool = False,
     pause_before_summary: bool = False,
     event_observer: Callable[[ProgressEvent], None] | None = None,
@@ -433,6 +433,7 @@ def run_graph_stream(
             started_at,
             target_groups=target_groups,
             group_hierarchy=group_hierarchy,
+            tissue_codes=tissue_codes,
             graph_input=graph_input,
             node_kinds=node_kinds,
             show_note_counts=show_note_counts,

@@ -8,7 +8,7 @@ const vm = require("node:vm");
 
 const { loadWorkbench, canonicalResult, descendants } = require("./helpers");
 
-for (const schemaVersion of ["1.0", "1.1", "1.2"]) {
+for (const schemaVersion of ["1.0", "1.1", "1.2", "1.3", "1.4"]) {
 test(`recognizes canonical ${schemaVersion} and indexes every result domain without rewriting it`, () => {
   const { context } = loadWorkbench();
   const result = canonicalResult(schemaVersion);
@@ -84,6 +84,179 @@ test(`all views render canonical ${schemaVersion} data and typed note-selection 
   assert.match(context.variableView.textContent, /Group extraction call/);
 });
 }
+
+test("a 1.3 mention with behavior and diagnostic certainty loads without rewriting", () => {
+  const { context } = loadWorkbench();
+  const result = canonicalResult("1.3");
+  const note = result.corpus.note_corpus["note-2"];
+  note.cancer_mentions = [{
+    presence: true, confidence: "max", evidence: [{ note_id: "note-2", text: note.content }],
+    status: "current", affected_tissue: "breast", metastasis: false,
+    behavior: "benign", diagnostic_certainty: "probable",
+  }];
+  const original = JSON.stringify(result);
+  context.result = result;
+  vm.runInContext("indexState(result)", context);
+
+  assert.equal(vm.runInContext("App.schemaVersion", context), "1.3");
+  assert.equal(vm.runInContext("App.notes.get('note-2').cancer_mentions[0].diagnostic_certainty", context), "probable");
+  context.noteView = vm.runInContext("noteDetail('note-2')", context);
+  assert.match(context.noteView.textContent, /breastcurrentmax/);
+  assert.doesNotMatch(context.noteView.textContent, /No cancer mentions recorded/);
+  assert.equal(JSON.stringify(result), original);
+});
+
+function stoppedResult() {
+  const result = canonicalResult("1.3");
+  result.case.variable_results[400] = {
+    item_id: 400, status: "not_applicable", value: null, extraction: null,
+    reason: null, blocking_item_ids: [], stopped_by: "not_reportable",
+  };
+  result.case.reportability_stop = { checkpoint: 1, reason: "Not reportable: no note mentions a neoplasm." };
+  return result;
+}
+
+test("a stopped case states its reason once and flags each variable as not reportable", () => {
+  const { context, document } = loadWorkbench();
+  const result = stoppedResult();
+  const original = JSON.stringify(result);
+  context.result = result;
+  vm.runInContext("indexState(result)", context);
+  assert.equal(JSON.stringify(result), original);
+
+  vm.runInContext("renderChrome()", context);
+  const chip = document.querySelector("#facts").querySelectorAll(".chip")
+    .find((node) => node.textContent === "not reportable (checkpoint 1)");
+  assert.equal(chip.getAttribute("title"), "Not reportable: no note mentions a neoplasm.");
+  assert.equal(chip.className, "chip");
+
+  vm.runInContext("renderTable()", context);
+  assert.match(document.querySelector("#table-wrap").textContent, /Not reportable/);
+  vm.runInContext("renderControlRoom()", context);
+  assert.match(document.querySelector("#control").textContent, /Not reportable/);
+  const views = [vm.runInContext("variableDetail(400)", context), vm.runInContext("groupDetail('diagnosis')", context)];
+  for (const view of views) assert.match(view.textContent, /Not reportable/);
+  for (const text of [document.querySelector("#table-wrap").textContent, document.querySelector("#control").textContent,
+    ...views.map((view) => view.textContent)]) {
+    assert.doesNotMatch(text, /no note mentions a neoplasm/);
+  }
+});
+
+test("a checkpoint 2 stop shows its checkpoint and coded reason", () => {
+  const { context, document } = loadWorkbench();
+  context.result = stoppedResult();
+  context.result.case.reportability_stop = {
+    checkpoint: 2,
+    reason: "Not reportable: primary site C500 (item 400, extracted), behavior 0 (item 523, extracted).",
+  };
+  vm.runInContext("indexState(result)", context);
+  vm.runInContext("renderChrome()", context);
+  const chip = document.querySelector("#facts").querySelectorAll(".chip")
+    .find((node) => node.textContent === "not reportable (checkpoint 2)");
+  assert.match(chip.getAttribute("title"), /behavior 0 \(item 523, extracted\)/);
+  vm.runInContext("renderTable()", context);
+  assert.match(document.querySelector("#table-wrap").textContent, /Not reportable/);
+});
+
+test("artifacts without a stop render no stop chip, and a malformed stop is rejected", () => {
+  for (const schemaVersion of ["1.0", "1.2", "1.3", "1.4"]) {
+    const { context, document } = loadWorkbench();
+    context.result = canonicalResult(schemaVersion);
+    vm.runInContext("indexState(result)", context);
+    vm.runInContext("renderChrome()", context);
+    assert.doesNotMatch(document.querySelector("#facts").textContent, /not reportable \(checkpoint/);
+  }
+  const { context } = loadWorkbench();
+  for (const stop of [{ checkpoint: "1", reason: "x" }, { checkpoint: 1, reason: 2 }, "stopped"]) {
+    context.bad = stoppedResult();
+    context.bad.case.reportability_stop = stop;
+    assert.throws(() => vm.runInContext("indexState(bad)", context), /reportability_stop/);
+  }
+});
+
+const cancerMention = (fields = {}) => ({
+  presence: true, confidence: "max", evidence: [{ note_id: "note-2", text: "Upper-outer quadrant" }],
+  status: "current", affected_tissue: "breast", metastasis: false, ...fields,
+});
+
+// The header chips of each mention card in a rendered note view.
+function mentionChips(view) {
+  const mentions = view.querySelectorAll(".section")
+    .find((section) => section.firstChild.textContent === "Cancer mentions");
+  return mentions.querySelectorAll(".card").map((card) => card.querySelectorAll("h4 .chip")
+    .map((chip) => ({ text: chip.textContent, className: chip.className, title: chip.getAttribute("title") })));
+}
+
+function renderedMentionChips(schemaVersion, mentions) {
+  const { context } = loadWorkbench();
+  context.result = canonicalResult(schemaVersion);
+  context.result.corpus.note_corpus["note-2"].cancer_mentions = mentions;
+  vm.runInContext("indexState(result)", context);
+  return mentionChips(vm.runInContext("noteDetail('note-2')", context));
+}
+
+test("mention cards label behavior and diagnostic certainty apart from model confidence", () => {
+  const [chips] = renderedMentionChips("1.3", [
+    cancerMention({ confidence: "max", behavior: "malignant", diagnostic_certainty: "possible" }),
+  ]);
+
+  assert.deepEqual(chips.map((chip) => chip.text),
+    ["current", "max", "behavior: malignant", "certainty: possible"]);
+  assert.equal(chips[1].title, null);
+  assert.match(chips[2].title, /behavior/i);
+  assert.match(chips[3].title, /not the model's confidence/);
+  for (const chip of chips.slice(2)) assert.equal(chip.className, "chip");
+});
+
+test("mention cards show only the 1.3 fields a mention records, with no defaults", () => {
+  const cards = renderedMentionChips("1.3", [
+    cancerMention({ metastasis: true }),
+    cancerMention({ behavior: "unknown" }),
+    cancerMention({ diagnostic_certainty: "definite" }),
+    cancerMention({ behavior: null, diagnostic_certainty: null }),
+  ]);
+
+  assert.deepEqual(cards.map((chips) => chips.map((chip) => chip.text)), [
+    ["current", "max", "metastatic"],
+    ["current", "max", "behavior: unknown"],
+    ["current", "max", "certainty: definite"],
+    ["current", "max"],
+  ]);
+  const [legacy] = renderedMentionChips("1.2", [cancerMention()]);
+  assert.deepEqual(legacy.map((chip) => chip.text), ["current", "max"]);
+});
+
+test("a mention field that is not text is rejected when the artifact loads", () => {
+  for (const fields of [{ behavior: 1 }, { diagnostic_certainty: { value: "definite" } }]) {
+    const { context } = loadWorkbench();
+    context.result = canonicalResult("1.3");
+    context.result.corpus.note_corpus["note-2"].cancer_mentions = [cancerMention(fields)];
+    assert.throws(() => vm.runInContext("indexState(result)", context),
+      new RegExp("mention\\." + Object.keys(fields)[0]));
+  }
+});
+
+test("the packaged 1.0 example renders its mention cards without the 1.3 chips", () => {
+  const { context } = loadWorkbench();
+  const examplePath = path.join(__dirname, "..", "src", "cipoc_workbench", "example", "case_state.json");
+  const example = JSON.parse(fs.readFileSync(examplePath, "utf8"));
+  context.result = example;
+  vm.runInContext("indexState(result)", context);
+
+  let rendered = 0;
+  for (const [noteId, note] of Object.entries(example.corpus.note_corpus)) {
+    if (!(note.cancer_mentions || []).length) continue;
+    context.noteId = noteId;
+    const cards = mentionChips(vm.runInContext("noteDetail(noteId)", context));
+    assert.deepEqual(cards.map((chips) => chips.map((chip) => [chip.text, chip.className, chip.title])),
+      note.cancer_mentions.map((m) => [
+        [m.status, "chip on", null], [m.confidence, "chip", null],
+        ...(m.metastasis ? [["metastatic", "chip warn", null]] : []),
+      ]));
+    rendered += cards.length;
+  }
+  assert.ok(rendered > 0);
+});
 
 test("string and integer primary citations navigate without losing leading zeros or scalar types", () => {
   for (const schemaVersion of ["1.0", "1.1"]) {
@@ -251,6 +424,48 @@ test("hormonal therapy and immunotherapy are independent treatment gate evidence
   }
 });
 
+test("a 1.4 default code shows its kind and basis, and a gate-closed group still reads as excluded", () => {
+  const { context } = loadWorkbench();
+  const result = canonicalResult("1.4");
+  result.inputs.target_variables.push({
+    group_id: "treatment", name: "Treatment", extract_as_group: true, stage: "dependent",
+    gate: ["treatment_present"], applies_to: null, note_filter: null,
+    variables: [{ item_id: 1390, name: "RX Summ--Chemo" }, { item_id: 1220, name: "RX Date Chemo" }],
+  });
+  const reason = "Corpus gate not met: ['treatment_present'].";
+  Object.assign(result.case.variable_results, {
+    1390: {
+      item_id: 1390, status: "default_code", value: "00", extraction: null, reason, blocking_item_ids: [],
+      gate_unmet: false, default_kind: "absent", default_basis: "gate_unmet",
+    },
+    1220: {
+      item_id: 1220, status: "not_applicable", value: null, extraction: null, reason, blocking_item_ids: [],
+      gate_unmet: true, default_kind: null, default_basis: null,
+    },
+  });
+  context.result = result;
+  vm.runInContext("indexState(result)", context);
+
+  assert.equal(vm.runInContext("statusLabel('default_code')", context), "Default code");
+  assert.equal(vm.runInContext("defaultSummary(App.case.variable_results['1390'])", context),
+    "no-value code, because its group's corpus gate wasn't met");
+  const state = vm.runInContext("groupState(App.groupById.get('treatment'))", context);
+  assert.equal(state.kind, "excluded");
+  assert.equal(state.reason, reason);
+  assert.equal(state.coded, 0);
+  const entry = "App.variables.find((v) => v.item_id === 1390)";
+  assert.equal(vm.runInContext(`indicatorFor(${entry}, 'confidence').key`, context), "default_code");
+  assert.equal(vm.runInContext(`indicatorFor(${entry}, 'confidence').hollow`, context), false);
+  assert.match(vm.runInContext("variableDetail(1390).textContent", context), /Default code.*no-value code/);
+  assert.match(vm.runInContext("variableDetail(1390).textContent", context), /corpus gate wasn't met/);
+
+  // The gate was wrong exactly when a value it gave misses.
+  vm.runInContext("indexTruth({1390: '00', 1220: ''}, 'test')", context);
+  assert.equal(vm.runInContext("groupVerdict(App.groupById.get('treatment')).finding", context), null);
+  vm.runInContext("indexTruth({1390: '01', 1220: '20200101'}, 'test')", context);
+  assert.equal(vm.runInContext("groupVerdict(App.groupById.get('treatment')).finding", context), "wrongly_excluded");
+});
+
 test("applicability preserves breast OR (cutaneous site AND melanoma) and historical leaves", () => {
   const { context } = loadWorkbench();
   const result = canonicalResult("1.1");
@@ -272,6 +487,79 @@ test("applicability preserves breast OR (cutaneous site AND melanoma) and histor
   assert.equal(vm.runInContext("applicabilityLabel({gross_primary_sites: ['breast'], histology_families: ['melanoma']})", context),
     "gross primary sites: breast / histology families: melanoma");
   assert.equal(vm.runInContext("applicabilityLabel({new_restriction: ['keep-visible']})", context), "new restriction: keep-visible");
+});
+
+test("candidate gross sites show as OR in the facts rail and applicability check, and stay optional", () => {
+  const { context, document } = loadWorkbench();
+  const result = canonicalResult("1.3");
+  result.inputs.target_variables[0].applies_to = { gross_primary_sites: ["ovary"], histology_families: [] };
+  result.case.case_facts = { candidate_gross_sites: ["breast", "ovary"] };
+  context.result = result;
+  vm.runInContext("indexState(result)", context);
+  vm.runInContext("renderChrome()", context);
+  assert.match(document.querySelector("#facts").textContent, /candidate gross sitesbreast or ovary/);
+  assert.match(vm.runInContext("groupDetail('diagnosis').textContent", context),
+    /gross_primary_site=unknown, candidate_gross_sites=breast or ovary/);
+
+  for (const facts of [{ gross_primary_site: "breast" }, { candidate_gross_sites: [] }]) {
+    const { context, document } = loadWorkbench();
+    context.result = canonicalResult("1.3");
+    context.result.case.case_facts = facts;
+    vm.runInContext("indexState(result)", context);
+    vm.runInContext("renderChrome()", context);
+    assert.doesNotMatch(document.querySelector("#facts").textContent, /candidate gross sites/);
+  }
+  context.bad = canonicalResult("1.3");
+  context.bad.case.case_facts = { candidate_gross_sites: "breast" };
+  assert.throws(() => vm.runInContext("indexState(bad)", context), /case_facts.candidate_gross_sites must be an array/);
+});
+
+test("candidate histology families show as OR in the facts rail and applicability check, and stay optional", () => {
+  const { context, document } = loadWorkbench();
+  const result = canonicalResult("1.3");
+  result.inputs.target_variables[0].applies_to = { histology_families: ["967"] };
+  result.case.case_facts = { candidate_histology_families: ["967", "968"] };
+  context.result = result;
+  vm.runInContext("indexState(result)", context);
+  vm.runInContext("renderChrome()", context);
+  assert.match(document.querySelector("#facts").textContent, /candidate histology families967 or 968/);
+  assert.match(vm.runInContext("groupDetail('diagnosis').textContent", context),
+    /histology=unknown, candidate_histology_families=967 or 968/);
+
+  for (const facts of [{ histology: "8500" }, { candidate_histology_families: [] }]) {
+    const { context, document } = loadWorkbench();
+    context.result = canonicalResult("1.3");
+    context.result.case.case_facts = facts;
+    vm.runInContext("indexState(result)", context);
+    vm.runInContext("renderChrome()", context);
+    assert.doesNotMatch(document.querySelector("#facts").textContent, /candidate histology families/);
+  }
+  context.bad = canonicalResult("1.3");
+  context.bad.case.case_facts = { candidate_histology_families: "967" };
+  assert.throws(() => vm.runInContext("indexState(bad)", context), /case_facts.candidate_histology_families must be an array/);
+});
+
+test("the histology steps show on the variable, stay optional, and must be well formed", () => {
+  const { context } = loadWorkbench();
+  const result = canonicalResult("1.3");
+  result.case.variable_results[400].extraction.histology = {
+    families: [], blocks: ["809-811"], reasoning: "No breast family fits.", listed: false,
+  };
+  const original = JSON.stringify(result);
+  context.result = result;
+  vm.runInContext("indexState(result)", context);
+  const view = vm.runInContext("variableDetail(400).textContent", context);
+  // No families row: the fallback chose blocks.
+  assert.match(view, /Histology stepsICD-O-3 blocks809-811on site's listnoreasoningNo breast family fits\./);
+  assert.equal(JSON.stringify(result), original);
+
+  context.result = canonicalResult("1.3");
+  vm.runInContext("indexState(result)", context);
+  assert.doesNotMatch(vm.runInContext("variableDetail(400).textContent", context), /Histology steps/);
+
+  context.bad = canonicalResult("1.3");
+  context.bad.case.variable_results[400].extraction.histology = { families: "850", reasoning: "x" };
+  assert.throws(() => vm.runInContext("indexState(bad)", context), /extraction.histology.families must be an array/);
 });
 
 test("alphanumeric note IDs remain strings and use lexical tie-breaking", () => {
@@ -308,6 +596,78 @@ test("the packaged example is a canonical artifact", () => {
   assert.doesNotThrow(() => vm.runInContext("variableDetail(App.variables[0].item_id)", context));
 });
 
+const stageGroup = (groupId, stage, dependsOn) => ({
+  group_id: groupId, name: groupId, stage, depends_on: dependsOn, variables: [],
+});
+function waveLayout(context, groups) {
+  context.groups = groups;
+  return JSON.parse(vm.runInContext(
+    "if (groups) App.groups = groups; JSON.stringify(waves().map((w) => [w.title, w.groups.map((g) => g.group_id)]))",
+    context));
+}
+
+test("waves follow the stage order initial, histology, discriminator, dependent", () => {
+  const { context, document } = loadWorkbench();
+  assert.deepEqual(waveLayout(context, [
+    stageGroup("treatment", "dependent"), stageGroup("schema", "discriminator"),
+    stageGroup("histology", "histology"), stageGroup("site", "initial"),
+    stageGroup("ssf", "dependent", ["schema"]), stageGroup("grade", "histology"),
+  ]), [
+    ["wave 1 · initial", ["site"]],
+    ["wave 2 · histology", ["histology", "grade"]],
+    ["wave 3 · discriminator", ["schema"]],
+    ["wave 4 · dependent", ["treatment"]],
+    ["wave 5 · dependent · after prerequisites", ["ssf"]],
+  ]);
+
+  const result = canonicalResult("1.2");
+  result.inputs.target_variables[0].stage = "histology";
+  context.result = result;
+  vm.runInContext("indexState(result); renderControlRoom()", context);
+  assert.deepEqual(document.querySelectorAll("#control .wave-head").map((node) => node.textContent),
+    ["wave 1 · histology"]);
+});
+
+test("unknown stages come after every known stage, in code-point order", () => {
+  const { context } = loadWorkbench();
+  assert.deepEqual(waveLayout(context, [
+    stageGroup("z", "zeta"), stageGroup("late", "dependent", ["a"]), stageGroup("b", "beta"),
+    stageGroup("dep", "dependent"), stageGroup("A", "Alpha"), stageGroup("first", "initial"),
+  ]), [
+    ["wave 1 · initial", ["first"]],
+    ["wave 2 · dependent", ["dep"]],
+    ["wave 3 · dependent · after prerequisites", ["late"]],
+    ["wave 4 · Alpha", ["A"]],
+    ["wave 5 · beta", ["b"]],
+    ["wave 6 · zeta", ["z"]],
+  ]);
+});
+
+test("two-stage artifacts keep their waves, and a group without a stage counts as initial", () => {
+  const { context } = loadWorkbench();
+  const examplePath = path.join(__dirname, "..", "src", "cipoc_workbench", "example", "case_state.json");
+  context.result = JSON.parse(fs.readFileSync(examplePath, "utf8"));
+  vm.runInContext("indexState(result)", context);
+  assert.deepEqual(waveLayout(context, null), [
+    ["wave 1 · initial", ["initial_llm_extraction"]],
+    ["wave 2 · dependent", ["histologic_type_and_behavior", "first_course_treatment", "lymph_node_removal",
+      "metastases", "site_specific_codes", "other", "breast_melanoma_only", "ovary_only", "prostate_only"]],
+  ]);
+
+  assert.deepEqual(waveLayout(context, [
+    stageGroup("dep", "dependent"), stageGroup("unset"), stageGroup("site", "initial"),
+    stageGroup("gated", "dependent", ["site"]), stageGroup("null", null), stageGroup("blank", ""),
+  ]), [
+    ["wave 1 · initial", ["unset", "site", "null", "blank"]],
+    ["wave 2 · dependent", ["dep"]],
+    ["wave 3 · dependent · after prerequisites", ["gated"]],
+  ]);
+  assert.deepEqual(waveLayout(context, [stageGroup("gated", "dependent", ["a"]), stageGroup("dep", "dependent")]), [
+    ["wave 1 · dependent", ["dep"]],
+    ["wave 2 · dependent · after prerequisites", ["gated"]],
+  ]);
+});
+
 const settle = () => new Promise((resolve) => setImmediate(resolve));
 const runB = () => {
   const result = canonicalResult("1.2");
@@ -323,6 +683,9 @@ async function openRun(harness, result = canonicalResult(), name = "run.json") {
   harness.context.file = { name, content: JSON.stringify(result) };
   return harness.evaluate("loadRunFile(file)");
 }
+const feedbackRequests = (h) => h.requests.filter((r) => r.url.includes("/feedback"));
+const truthUrls = (h) => h.requests.filter((r) => /ground[_-]truth/.test(r.url)).map((r) => r.url);
+const RUN_TRUTH_URL = "/api/ground-truth/files/run.json";
 
 function reviewSnapshot(h) {
   const nodes = [".views", "#case-summary", "#facts", "#run-source", "#view-notes", "#view-variables", "#view-run", "#detail", "#tooltip"]
@@ -398,7 +761,7 @@ test("post-validation rendering failures restore all prior nodes, form edits, st
     assert.equal(await loading, false);
     assert.deepEqual(reviewSnapshot(h), before);
     assert.equal(h.document.querySelector('#truth-file').value, 'keep-reference.json');
-    assert.equal(h.requests.length, 1, 'failed activation must not start feedback loading');
+    assert.equal(h.requests.length, 2, 'failed activation must not start feedback or ground-truth loading');
     assert.match(h.document.querySelector('#run-load-status').textContent, /injected rendering failure/);
     h.evaluate(renderer + ' = originalRenderer');
     // The restored elements, not clones lacking handlers, remain interactive.
@@ -481,7 +844,7 @@ test("local activation clears case-local state but preserves view, layout, group
   assert.equal(h.evaluate("App.runSource"), "<img onerror=bad>.json");
   assert.match(h.document.querySelector("#run-source").textContent, /<img onerror=bad>\.json/);
   assert.equal(h.document.querySelector("#run-source img"), null);
-  assert.ok(h.requests.every((r) => r.url.startsWith("/api/runs/") && !r.options.body));
+  assert.ok(h.requests.every((r) => (r.url.startsWith("/api/runs/") || r.url.startsWith("/api/ground-truth/files/")) && !r.options.body));
   assert.ok([...h.storage.keys()].every((key) => key.startsWith("cipoc-lens")));
 });
 
@@ -651,7 +1014,7 @@ test("first local load activates an empty workbench and uses only run-scoped fee
   for (const tab of h.document.querySelectorAll(".view-tab")) assert.equal(tab.disabled, false);
   h.document.querySelector('[data-view="run"]').click();
   assert.equal(h.document.querySelector("#view-run").hidden, false);
-  assert.equal(h.requests.filter((r) => r.url.includes("ground-truth")).length, 0);
+  assert.deepEqual(truthUrls(h), [RUN_TRUTH_URL]);
   const feedback = h.requests.find((r) => r.url.includes("/feedback"));
   assert.equal(feedback.url, "/api/runs/" + canonicalResult().run.run_id + "/feedback");
   feedback.resolve(feedbackDocument(canonicalResult().run.run_id)); await settle();
@@ -710,7 +1073,7 @@ test("late empty startup response cannot reset a pending or completed local sele
     if (!completed) { h.reads[0].resolve(); assert.equal(await local, true); }
     assert.equal(h.evaluate("App.run.run_id"), runB().run.run_id);
     assert.equal(h.document.querySelector("#boot").hidden, true);
-    assert.equal(h.requests.filter((r) => r.url.includes("ground-truth")).length, 0);
+    assert.deepEqual(truthUrls(h), [RUN_TRUTH_URL]);
   }
 });
 
@@ -743,7 +1106,7 @@ test("late startup fetch cannot replace a local selection, including a pending l
   h.reads[0].resolve();
   assert.equal(await local, true);
   assert.equal(h.evaluate("App.run.run_id"), runB().run.run_id);
-  assert.equal(h.requests.filter((r) => r.url.includes("ground-truth")).length, 0);
+  assert.deepEqual(truthUrls(h), [RUN_TRUTH_URL]);
 });
 
 test("startup error leaves Load Run accessible, and catalog or feedback failure never prevents local review", async () => {
@@ -784,7 +1147,7 @@ test("startup ground truth is non-blocking and cannot follow a local switch or s
   h.reads[1].resolve(); await referenceRead;
   assert.equal(h.evaluate("App.truth.size"), 0);
   assert.equal(h.evaluate("App.truthSource"), null);
-  assert.equal(h.requests.filter((r) => r.url.includes("ground-truth")).length, 1);
+  assert.deepEqual(truthUrls(h), ["/api/runs/" + canonicalResult().run.run_id + "/ground-truth", RUN_TRUTH_URL]);
 });
 
 test("reference picker also uses latest-read wins and reports only current read errors", async () => {
@@ -797,10 +1160,12 @@ test("reference picker also uses latest-read wins and reports only current read 
   h.reads[2].resolve(); await second;
   h.reads[1].reject(); await first;
   assert.equal(h.evaluate("truthFor(400)"), "second");
-  assert.equal(h.alerts.length, 0);
+  assert.equal(h.document.querySelector("#truth-status").textContent, "Loaded truth.json");
   const failed = h.evaluate("onTruthFile(event)");
   h.reads[3].reject(); await failed;
-  assert.match(h.alerts[0], /Could not load ground truth/);
+  assert.match(h.document.querySelector("#truth-status").textContent, /^Could not load truth\.json: /);
+  assert.ok(h.document.querySelector("#truth-status").classList.contains("bad"));
+  assert.equal(h.alerts.length, 0);
 });
 
 test("current activation reference reads survive invalid, cancelled, and save-blocked run selections", async () => {
@@ -877,6 +1242,79 @@ test("automatic truth requires an explicit matching run binding, with no unbound
   assert.equal(h.evaluate('App.truth.size'), 0);
 });
 
+test("an opened run loads the ground-truth file with the same name and says so", async () => {
+  const h = loadWorkbench({ manualFetch: true });
+  const status = () => h.document.querySelector("#truth-status");
+  const name = "case 01 <b>.json";
+  assert.equal(await openRun(h, canonicalResult(), name), true);
+  assert.equal(status().textContent, "Checking for matching ground truth...");
+  const lookup = h.requests.find((r) => r.url.includes("ground-truth"));
+  assert.equal(lookup.url, "/api/ground-truth/files/" + encodeURIComponent(name));
+  lookup.resolve({ name, values: { 400: "C504" } }); await settle();
+  assert.equal(h.evaluate("truthFor(400)"), "C504");
+  assert.equal(h.evaluate("App.truthSource"), name);
+  assert.equal(status().textContent, "Loaded " + name);
+  assert.equal(status().classList.contains("bad"), false);
+  assert.equal(h.document.querySelector('[data-lens="accuracy"]').hidden, false);
+});
+
+test("without a matching ground-truth file the status points to the picker", async () => {
+  const name = "case01.json";
+  for (const [body, statusCode] of [
+    [{ detail: "No matching ground-truth file." }, 404],
+    [{ detail: "No --ground-truth-dir was configured." }, 409],
+    [{ name: "other.json", values: { 400: "C504" } }, 200],
+    [{ name, values: {} }, 200],
+    [{ name, values: [] }, 200],
+  ]) {
+    const h = loadWorkbench({ manualFetch: true });
+    await openRun(h, canonicalResult(), name);
+    h.requests.find((r) => r.url.includes("ground-truth")).resolve(body, statusCode); await settle();
+    assert.equal(h.evaluate("App.truth.size"), 0, JSON.stringify(body));
+    assert.equal(h.document.querySelector("#truth-status").textContent,
+      "No matching ground truth found. Click Ground truth\u2026 to choose a file.");
+    h.context.event = { target: { files: [{ name: "picked.json", content: '{"400":"C504"}' }] } };
+    await h.evaluate("onTruthFile(event)");
+    assert.equal(h.document.querySelector("#truth-status").textContent, "Loaded picked.json");
+  }
+  const h = loadWorkbench({ manualFetch: true });
+  await openRun(h, canonicalResult(), name);
+  h.requests.find((r) => r.url.includes("ground-truth")).resolve({ detail: "Cannot read the ground-truth document." }, 500);
+  await settle();
+  assert.equal(h.document.querySelector("#truth-status").textContent, "Could not read the matching ground-truth file.");
+  assert.ok(h.document.querySelector("#truth-status").classList.contains("bad"));
+});
+
+test("a late ground-truth match cannot replace a picked file or follow a run switch", async () => {
+  const h = loadWorkbench({ manualFetch: true });
+  await openRun(h, canonicalResult(), "a.json");
+  const first = h.requests.find((r) => r.url.endsWith("/a.json"));
+  h.context.event = { target: { files: [{ name: "picked.json", content: '{"400":"picked"}' }] } };
+  await h.evaluate("onTruthFile(event)");
+  first.resolve({ name: "a.json", values: { 400: "stale" } }); await settle();
+  assert.equal(h.evaluate("truthFor(400)"), "picked");
+  assert.equal(h.document.querySelector("#truth-status").textContent, "Loaded picked.json");
+
+  await openRun(h, canonicalResult(), "b.json");
+  const second = h.requests.find((r) => r.url.endsWith("/b.json"));
+  await openRun(h, runB(), "c.json");
+  second.resolve({ name: "b.json", values: { 400: "stale" } }); await settle();
+  assert.equal(h.evaluate("App.truth.size"), 0);
+  assert.equal(h.document.querySelector("#truth-status").textContent, "Checking for matching ground truth...");
+});
+
+test("startup ground truth names the file the server bound", async () => {
+  const h = loadWorkbench({ manualFetch: true });
+  const boot = h.evaluate("boot()");
+  h.requests.find((r) => r.url === "case_state.json").resolve(canonicalResult());
+  await boot;
+  const runId = canonicalResult().run.run_id;
+  assert.deepEqual(truthUrls(h), ["/api/runs/" + runId + "/ground-truth"]);
+  h.requests.at(-1).resolve({ run_id: runId, values: { 400: "C504" }, source: "case01.json" }); await settle();
+  assert.equal(h.evaluate("App.truthSource"), "case01.json");
+  assert.equal(h.document.querySelector("#truth-status").textContent, "Loaded case01.json");
+});
+
 test("legacy sparse annotation documents stay readable without mutating server response metadata", async () => {
   const h = loadWorkbench({ manualFetch: true });
   await openRun(h);
@@ -897,7 +1335,7 @@ test("legacy sparse annotation documents stay readable without mutating server r
   assert.equal(note.querySelector('.fb-save').disabled, false);
   assert.equal(h.evaluate("currentAnnotation('variable',400).note"), '');
   assert.equal(JSON.stringify(document), before);
-  assert.equal(h.requests.length, 1, 'reading legacy feedback must not trigger a migration write');
+  assert.ok(h.requests.every((r) => !r.options.body), 'reading legacy feedback must not trigger a migration write');
 });
 
 test("feedback saves keep arbitrary entity IDs in the query, not URL path segments", async () => {
@@ -927,20 +1365,20 @@ test("feedback A/B/A loads use canonical identity and activation, never overlapp
   const h = loadWorkbench({ manualFetch: true });
   const a = canonicalResult(), b = runB();
   await openRun(h, a);
-  const firstA = h.requests.at(-1);
+  const firstA = feedbackRequests(h).at(-1);
   await openRun(h, b);
-  const requestB = h.requests.at(-1);
+  const requestB = feedbackRequests(h).at(-1);
   requestB.resolve(feedbackDocument(b.run.run_id, "B review")); await settle();
   assert.equal(h.evaluate("annotationFor('variable',400).note"), "B review");
   await openRun(h, a);
-  const secondA = h.requests.at(-1);
+  const secondA = feedbackRequests(h).at(-1);
   assert.equal(h.evaluate("annotationFor('variable',400)"), null);
   firstA.resolve(feedbackDocument(a.run.run_id, "stale A response")); await settle();
   assert.equal(h.evaluate("annotationFor('variable',400)"), null);
   secondA.resolve(feedbackDocument(a.run.run_id, "saved A review")); await settle();
   assert.equal(h.evaluate("annotationFor('variable',400).note"), "saved A review");
   assert.equal(h.evaluate("App.feedbackWritable"), true);
-  assert.deepEqual(h.requests.map((r) => r.url), [a, b, a].map((r) => "/api/runs/" + r.run.run_id + "/feedback"));
+  assert.deepEqual(feedbackRequests(h).map((r) => r.url), [a, b, a].map((r) => "/api/runs/" + r.run.run_id + "/feedback"));
 });
 
 test("read-only capability, identity mismatch and corrupt feedback are explicit and cannot write", async () => {
@@ -962,7 +1400,7 @@ test("read-only capability, identity mismatch and corrupt feedback are explicit 
     assert.equal(h.document.querySelector(".fb-text").disabled, true);
     assert.match(h.document.querySelector("#detail-body").textContent, /Use --feedback-dir|Feedback unavailable/);
     assert.equal(await h.evaluate("saveAnnotation('variable',400,{flags:[],note:'no write'},h('span'))"), false);
-    assert.equal(h.requests.length, 1);
+    assert.ok(h.requests.every((r) => !r.options.body));
   }
 });
 
@@ -1067,7 +1505,7 @@ test("defensive save completion guard includes activation even when the run UUID
   // The UI blocks this switch; simulate an external activation to exercise the callback guard.
   h.evaluate("App.feedbackPending.clear(); App.feedbackDraft.clear()");
   await openRun(h);
-  h.requests.at(-1).resolve(feedbackDocument(canonicalResult().run.run_id, "current saved")); await settle();
+  feedbackRequests(h).at(-1).resolve(feedbackDocument(canonicalResult().run.run_id, "current saved")); await settle();
   h.evaluate("App.feedbackDraft.set('variable:400',{flags:[],note:'current draft'})");
   oldPut.resolve({ run_id: canonicalResult().run.run_id, kind: "variable", id: "400", annotation: { flags: [], note: "stale save" } });
   assert.equal(await saving, false);

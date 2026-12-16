@@ -34,7 +34,7 @@ diagnoses, treatments, disease status, etc.) over specific values. Output only t
 prose. Do not add any preamble, heading, labels, or statements about cancer presence or \
 your confidence.
 - keywords: three to eight keywords that can be used as tags for content filters. Focus on \
-the main activities/findings. Always provide keywords — every note has at least a visit \
+the main activities/findings. Always provide keywords \u2014 every note has at least a visit \
 purpose or main finding to tag.
 
 Guidelines:
@@ -45,13 +45,24 @@ Guidelines:
 
 
 CANCER_MENTIONS_PROMPT = """\
-Identify every distinct cancer case mentioned in the note. For each mention, report:
+Identify every distinct neoplasm mentioned in the note: malignant, borderline, and benign tumors, \
+and any mass, nodule, lesion, or similar finding that could be a neoplasm, even without a diagnosis. \
+For each mention, report:
 - status: "current" (ongoing), "recent" (resolved <10 years prior), or "historical" (resolved 10+ years prior).
-- affected_tissue: the primary organ or tissue affected.
-- metastasis: whether metastases are mentioned for that case.
+- affected_tissue: the primary organ or tissue affected, chosen from the listed tissues.
+- metastasis: whether metastases are mentioned for that neoplasm.
+- behavior: "malignant" (including in situ), "benign" (including borderline or uncertain whether \
+benign or malignant), or "unknown" (the note doesn't establish behavior, including a mass, nodule, \
+or lesion with no diagnosis yet).
+- diagnostic_certainty: how certain the note's wording makes the diagnosis. "definite" when the \
+diagnosis is stated, for example on pathology or as the clinician's diagnosis; "probable" for SEER \
+ambiguous terms that count as a diagnosis, such as "probable", "presumed", "most likely", "suspicious for", \
+"consistent with" or "compatible with"; "possible" for those that don't, such as "possible", \
+"cannot be ruled out", "questionable", "suggests" or "worrisome", and for bare "likely". This \
+describes the note's wording, not your confidence.
 - presence: true (each reported mention is, by definition, present in the note).
 - confidence: your confidence in the reported details for that mention.
 - evidence: verbatim text span(s) from the note supporting that mention.
 
-If no cancer is mentioned, return an empty list.
+If the note mentions no neoplasm, mass, nodule, or lesion, return an empty list.
 """

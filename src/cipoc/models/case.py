@@ -11,6 +11,7 @@ class VariableStatus(str, Enum):
     PENDING = "pending"
     STRUCTURED_DATA = "structured_data"
     EXTRACTED = "extracted"
+    DEFAULT_CODE = "default_code"
     NOT_FOUND = "not_found"
     NOT_APPLICABLE = "not_applicable"
     ERROR = "error"
@@ -20,11 +21,44 @@ class VariableStatus(str, Enum):
 COMPLETED_VARIABLE_STATUSES = {
     VariableStatus.STRUCTURED_DATA,
     VariableStatus.EXTRACTED,
+    VariableStatus.DEFAULT_CODE,
     VariableStatus.NOT_FOUND,
     VariableStatus.NOT_APPLICABLE,
     VariableStatus.ERROR,
 }
 TERMINAL_VARIABLE_STATUSES = COMPLETED_VARIABLE_STATUSES | {VariableStatus.BLOCKED}
+
+
+class DefaultCodeKind(str, Enum):
+    """Which of an item's default codes a ``DEFAULT_CODE`` result holds."""
+
+    ABSENT = "absent"
+    UNKNOWN = "unknown"
+
+
+class DefaultCodeBasis(str, Enum):
+    """Why a variable took a default code instead of one read from the notes."""
+
+    NOT_MENTIONED = "not_mentioned"
+    UNSETTLED = "unsettled"
+    GATE_UNMET = "gate_unmet"
+
+
+class ExtractionStop(str, Enum):
+    """Case-level determinations that close every variable still pending."""
+
+    NOT_REPORTABLE = "not_reportable"
+
+
+class ReportabilityStop(BaseModel):
+    """The reportability checkpoint that stopped a case, recorded once for the case."""
+
+    checkpoint: int = Field(
+        description="Checkpoint that stopped the case: 1 after the note scan, 2 after the histology stage.",
+    )
+    reason: str = Field(
+        description="The determination and what it rests on: the caller-supplied facts, or each mention's note, behavior, diagnostic certainty and evidence.",
+    )
 
 
 class CaseVariableResult(BaseModel):
@@ -47,6 +81,22 @@ class CaseVariableResult(BaseModel):
     blocking_item_ids: list[int] = Field(
         default_factory=list,
         description="Unresolved variable dependencies when status is blocked.",
+    )
+    stopped_by: ExtractionStop | None = Field(
+        default=None,
+        description="Set when extraction didn't run because a case-level determination stopped it. The case holds the evidence, so the variable carries no reason of its own.",
+    )
+    gate_unmet: bool = Field(
+        default=False,
+        description="Set on a not-applicable variable whose group closed because its corpus gate wasn't met, rather than because the site excluded it. Such a variable takes its no-value code when the case is finalized, if it has one.",
+    )
+    default_kind: DefaultCodeKind | None = Field(
+        default=None,
+        description="For a default-code variable, which default it holds: the item's no-value code (absent) or its unknown code.",
+    )
+    default_basis: DefaultCodeBasis | None = Field(
+        default=None,
+        description="For a default-code variable, why it took a default: the notes never mention it, they discuss it without settling a code, or its group's corpus gate wasn't met.",
     )
 
     @model_validator(mode="after")
@@ -79,6 +129,30 @@ class CaseVariableResult(BaseModel):
                     "The case value must match the validated extraction value."
                 )
 
+        elif self.status == VariableStatus.DEFAULT_CODE:
+            if self.value is None:
+                raise ValueError("Default-code variables require a value.")
+            if self.default_kind is None or self.default_basis is None:
+                raise ValueError("Default-code variables require a default kind and basis.")
+            if self.default_basis == DefaultCodeBasis.GATE_UNMET:
+                if self.extraction is not None:
+                    raise ValueError("A default for an unmet gate cannot carry an extraction.")
+                if not self.reason:
+                    raise ValueError("A default for an unmet gate requires the gate's reason.")
+            else:
+                if (
+                    self.extraction is None
+                    or not self.extraction.is_valid
+                    or self.extraction.value is not None
+                ):
+                    raise ValueError(
+                        "A default for a variable the notes didn't settle requires a valid extraction with no value."
+                    )
+                if (self.default_basis == DefaultCodeBasis.UNSETTLED) != bool(self.extraction.spans):
+                    raise ValueError(
+                        "A default's basis must be unsettled exactly when its extraction quotes the notes."
+                    )
+
         elif self.status == VariableStatus.NOT_FOUND:
             if (
                 self.extraction is None
@@ -92,8 +166,8 @@ class CaseVariableResult(BaseModel):
         elif self.status == VariableStatus.NOT_APPLICABLE:
             if self.extraction is not None:
                 raise ValueError("Not-applicable variables cannot carry an extraction.")
-            if not self.reason:
-                raise ValueError("Not-applicable variables require a reason.")
+            if not self.reason and self.stopped_by is None:
+                raise ValueError("Not-applicable variables require a reason or a case-level stop.")
 
         elif self.status == VariableStatus.ERROR:
             if self.extraction is not None and self.extraction.is_valid:
@@ -111,16 +185,40 @@ class CaseVariableResult(BaseModel):
 
         if self.status != VariableStatus.BLOCKED and self.blocking_item_ids:
             raise ValueError("Only blocked variables may identify blocking variable IDs.")
+        if self.status != VariableStatus.NOT_APPLICABLE and self.stopped_by is not None:
+            raise ValueError("Only not-applicable variables may record a case-level stop.")
+        if self.status != VariableStatus.NOT_APPLICABLE and self.gate_unmet:
+            raise ValueError("Only not-applicable variables may record an unmet gate.")
+        if self.status != VariableStatus.DEFAULT_CODE and (
+            self.default_kind is not None or self.default_basis is not None
+        ):
+            raise ValueError("Only default-code variables may record a default kind or basis.")
         if self.status not in {
             VariableStatus.STRUCTURED_DATA,
             VariableStatus.EXTRACTED,
+            VariableStatus.DEFAULT_CODE,
         }:
             if self.value is not None:
                 raise ValueError(
-                    "Only structured-data or extracted variables may carry a value."
+                    "Only structured-data, extracted or default-code variables may carry a value."
                 )
 
         return self
+
+
+class SsfEquivalent(BaseModel):
+    """A CS Site-Specific Factor extracted in place of requested items its diagnosis year predates.
+
+    The SSF wasn't requested, so its result is keyed by its own item ID and the
+    run's inputs don't list it. This records where it came from.
+    """
+
+    item_id: int = Field(description="The SSF's own NAACCR item ID, e.g. 2890.")
+    label: str = Field(description="Which SSF it is, e.g. 'CS SSF2'.")
+    name: str = Field(description="The schemas' name for it, e.g. 'FIGO Stage'.")
+    replaces: list[int] = Field(description="The requested items it stands in for, each ending NOT_APPLICABLE with a reason naming it.")
+    schemas: list[str] = Field(description="The candidate CS or TNM schemas, which all hold the requested items in this SSF.")
+    group_id: str | None = Field(default=None, description="The group it's extracted with: the requested items' group.")
 
 
 class ReviewFlagType(str, Enum):
@@ -129,6 +227,8 @@ class ReviewFlagType(str, Enum):
     ERROR = "error"
     INVALID_EXTRACTION = "invalid_extraction"
     LOW_CONFIDENCE = "low_confidence"
+    MULTIPLE_CANDIDATE_SITES = "multiple_candidate_sites"
+    UNLISTED_SITE_HISTOLOGY = "unlisted_site_histology"
 
 
 class ReviewFlag(BaseModel):
@@ -142,9 +242,10 @@ class ReviewFlag(BaseModel):
 class CaseReport(BaseModel):
     """Auditability roll-up produced when a case is finalized.
 
-    Carries the variables a human should look at — errors, extractions that
-    failed validation, and accepted-but-low-confidence values — so the report is
-    empty exactly when nothing needs review.
+    Carries the variables a human should look at -- errors, extractions that
+    failed validation, accepted-but-low-confidence values, a Primary Site the
+    notes split across several tissues, and a histology off the coded site's
+    SEER list -- so the report is empty exactly when nothing needs review.
     """
 
     flags: list[ReviewFlag] = Field(default_factory=list)
@@ -158,9 +259,9 @@ class Case(BaseModel):
     """Durable snapshot of a finished extraction.
 
     Holds the final coded values plus the explanations needed to interpret them
-    — blocked/not-applicable reasons, errors, and any fatal blocker. Live
-    orchestration bookkeeping (what's still pending, whether the run may
-    continue) belongs to ``CaseState``, not here.
+    -- blocked/not-applicable reasons, errors, any reportability stop, and any
+    fatal blocker. Live orchestration bookkeeping (what's still pending, whether
+    the run may continue) belongs to ``CaseState``, not here.
     """
 
     case_facts: CaseFacts | None = Field(
@@ -176,20 +277,34 @@ class Case(BaseModel):
         default=None,
         description="Reason no further extraction could be attempted for this case.",
     )
+    reportability_stop: ReportabilityStop | None = Field(
+        default=None,
+        description="The reportability checkpoint that closed the case's remaining variables, if one did. A normal outcome, unlike fatal_blocker.",
+    )
     report: CaseReport | None = Field(
         default=None,
-        description="Review roll-up flagging errors, invalid extractions, and low-confidence values.",
+        description="Review roll-up flagging errors, invalid extractions, low-confidence values, several candidate tissues, and a histology off the site's list.",
+    )
+    ssf_equivalents: dict[int, SsfEquivalent] = Field(
+        default_factory=dict,
+        description="The CS Site-Specific Factors extracted in place of requested items, keyed by the SSF's item ID. Each SSF's result is in variable_results under the same key.",
     )
 
     @model_validator(mode="after")
     def check_result_keys(self):
-        """The dict key must equal each result's own item ID — the one integrity
+        """The dict key must equal each result's own item ID -- the one integrity
         invariant a final snapshot still needs."""
         for item_id, result in self.variable_results.items():
             if result.item_id != item_id:
                 raise ValueError(
                     f"Variable result key {item_id} does not match item ID "
                     f"{result.item_id}."
+                )
+        for item_id, equivalent in self.ssf_equivalents.items():
+            if equivalent.item_id != item_id:
+                raise ValueError(
+                    f"SSF equivalent key {item_id} does not match item ID "
+                    f"{equivalent.item_id}."
                 )
         for key, selection in self.note_selection.items():
             expected_key = f"group:{selection.group_id}"
